@@ -1,0 +1,7 @@
+{
+  "quizzes": [
+    {"id": 21, "coursemodule": 201, "course": 3, "name": "Chapter 2 quiz", "timeopen": 1795000000, "timeclose": 1796100000},
+    {"id": 22, "coursemodule": 202, "course": 5, "name": "Open practice quiz", "timeopen": 0, "timeclose": 0}
+  ],
+  "warnings": []
+}

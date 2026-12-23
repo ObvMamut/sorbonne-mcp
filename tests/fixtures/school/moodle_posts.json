@@ -1,0 +1,23 @@
+{
+  "posts": [
+    {
+      "id": 501,
+      "subject": "Exam date moved",
+      "author": {"id": 7, "fullname": "Alex Teacher"},
+      "message": "<p>The exam is now on <b>Friday</b>.</p><p>Bring a calculator.</p>",
+      "messageformat": 1,
+      "timecreated": 1795700000,
+      "timemodified": 1795700000
+    },
+    {
+      "id": 503,
+      "subject": "Re: Exam date moved",
+      "author": {"id": 42, "fullname": "Sam Example"},
+      "message": "<p>Thanks!</p>",
+      "messageformat": 1,
+      "timecreated": 1795800000,
+      "timemodified": 1795800000
+    }
+  ],
+  "warnings": []
+}

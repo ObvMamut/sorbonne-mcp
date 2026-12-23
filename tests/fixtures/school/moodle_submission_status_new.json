@@ -1,0 +1,9 @@
+{
+  "lastattempt": {
+    "submission": {"id": 78, "userid": 42, "attemptnumber": 0, "timecreated": 1795500000, "timemodified": 1795500100, "status": "new"},
+    "submissionsenabled": true,
+    "locked": false,
+    "graded": false
+  },
+  "warnings": []
+}

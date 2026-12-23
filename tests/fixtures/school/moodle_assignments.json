@@ -1,0 +1,31 @@
+{
+  "courses": [
+    {
+      "id": 3,
+      "fullname": "Mathematics 101",
+      "shortname": "MATHS101",
+      "assignments": [
+        {
+          "id": 11,
+          "cmid": 101,
+          "course": 3,
+          "name": "Problem set 4",
+          "duedate": 1796000000,
+          "allowsubmissionsfromdate": 1795000000,
+          "intro": "<p>Solve exercises 1&ndash;5.</p><p>Hand in a <b>PDF</b>.</p>",
+          "introformat": 1
+        },
+        {
+          "id": 12,
+          "cmid": 102,
+          "course": 3,
+          "name": "Reading log",
+          "duedate": 0,
+          "intro": "",
+          "introformat": 1
+        }
+      ]
+    }
+  ],
+  "warnings": []
+}

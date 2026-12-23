@@ -1,0 +1,40 @@
+[project]
+name = "sorbonne-mcp"
+version = "0.1.0"
+description = "MCP server for Moodle and Zimbra at Sorbonne Université"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx",
+    "icalendar==7.3.2",
+    "mcp==1.30.0",
+]
+
+[project.scripts]
+sorbonne-mcp = "sorbonne_mcp.__main__:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sorbonne_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.mypy]
+strict = true
+files = ["src"]

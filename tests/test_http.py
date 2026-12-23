@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+
+from sorbonne_mcp.config import Config, MoodleSettings, Paths, ZimbraSettings
+from sorbonne_mcp.http import LinkedFiles, access_token, http_app
+from sorbonne_mcp.server import App
+
+URL = "http://nas.example:8790"
+CONFIG = Config(
+    MoodleSettings("https://moodle.example.org", "1"),
+    ZimbraSettings("mail.example.org", "me@school.example"),
+)
+INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "t", "version": "1"},
+    },
+}
+ACCEPT = {"accept": "application/json, text/event-stream"}
+
+
+class Clock:
+    now = datetime(2026, 12, 23, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def files(tmp_path: Path) -> LinkedFiles:
+    return LinkedFiles(tmp_path / "links", URL, clock=Clock())
+
+
+@asynccontextmanager
+async def _client(
+    paths: Paths, files: LinkedFiles, *, base: str = URL
+) -> AsyncIterator[httpx.AsyncClient]:
+    app = http_app(App(CONFIG, paths, httpx.AsyncClient(), files), files, URL)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=base) as client:
+            yield client
+
+
+def test_the_access_token_is_long_private_and_stable(paths: Paths) -> None:
+    token = access_token(paths)
+    assert len(token) >= 40 and access_token(paths) == token
+    assert (paths.root / "access_token").stat().st_mode & 0o777 == 0o600
+
+
+async def test_only_the_access_token_opens_the_server(paths: Paths, files: LinkedFiles) -> None:
+    token = access_token(paths)
+    async with _client(paths, files) as client:
+        for header in ({}, {"authorization": "Bearer wrong"}, {"authorization": token}):
+            answer = await client.post("/mcp", json=INIT, headers={**ACCEPT, **header})
+            assert answer.status_code == 401, header
+        answer = await client.post(
+            "/mcp", json=INIT, headers={**ACCEPT, "authorization": f"Bearer {token}"}
+        )
+        assert answer.status_code == 200 and "sorbonne" in answer.text
+        assert (await client.get("/anything")).status_code == 401
+
+
+async def test_another_host_name_is_refused(paths: Paths, files: LinkedFiles) -> None:
+    headers = {**ACCEPT, "authorization": f"Bearer {access_token(paths)}"}
+    async with _client(paths, files, base="http://evil.example:8790") as client:
+        assert (await client.post("/mcp", json=INIT, headers=headers)).status_code == 421
+
+
+async def test_health_says_nothing_else(paths: Paths, files: LinkedFiles) -> None:
+    async with _client(paths, files) as client:
+        answer = await client.get("/health")
+        assert (answer.status_code, answer.text) == (200, "ok")
+
+
+async def test_a_file_link_works_once_without_the_access_token(
+    paths: Paths, files: LinkedFiles
+) -> None:
+    text = files.deliver("cours é.pdf", b"%PDF")
+    link = next(word for word in text.split() if word.startswith(URL)).strip("'")
+    async with _client(paths, files) as client:
+        answer = await client.get(link)
+        assert answer.content == b"%PDF"
+        assert answer.headers["content-disposition"].startswith("attachment")
+        assert (await client.get(link)).status_code == 404
+        assert (await client.get("/files/guess")).status_code == 404
+    assert os.listdir(files.folder) == []
+
+
+async def test_an_unused_link_expires_and_its_file_goes(paths: Paths, files: LinkedFiles) -> None:
+    text = files.deliver("a.pdf", b"1")
+    link = next(word for word in text.split() if word.startswith(URL)).strip("'")
+    assert isinstance(files.clock, Clock)
+    files.clock.now += timedelta(minutes=11)
+    async with _client(paths, files) as client:
+        assert (await client.get(link)).status_code == 404
+    assert os.listdir(files.folder) == []
+
+
+def test_files_left_by_a_crash_are_cleared_at_start(tmp_path: Path) -> None:
+    LinkedFiles(tmp_path / "links", URL).deliver("a.pdf", b"1")
+    LinkedFiles(tmp_path / "links", URL)
+    assert os.listdir(tmp_path / "links") == []

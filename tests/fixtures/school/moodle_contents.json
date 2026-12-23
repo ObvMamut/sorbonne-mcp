@@ -1,0 +1,37 @@
+[
+  {
+    "id": 601,
+    "name": "General",
+    "summary": "",
+    "summaryformat": 1,
+    "modules": [
+      {"id": 302, "modname": "forum", "name": "Questions"}
+    ]
+  },
+  {
+    "id": 602,
+    "name": "Week 1",
+    "summary": "<p>Intro to <i>limits</i>.</p>",
+    "summaryformat": 1,
+    "modules": [
+      {
+        "id": 311,
+        "modname": "resource",
+        "name": "Lecture notes",
+        "contents": [
+          {"type": "file", "filename": "notes-week1.pdf", "filesize": 120000}
+        ]
+      },
+      {
+        "id": 312,
+        "modname": "folder",
+        "name": "Worksheets",
+        "contents": [
+          {"type": "file", "filename": "sheet-a.pdf", "filesize": 5000},
+          {"type": "url", "filename": "external link", "fileurl": "https://example.org/x"},
+          {"type": "file", "filename": "sheet-b.pdf", "filesize": 6000}
+        ]
+      }
+    ]
+  }
+]

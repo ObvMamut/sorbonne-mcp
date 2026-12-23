@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+secrets/
+config.toml
+state.json
+password
+moodle_token
+*.token
+.superpowers/
+.claude/
+access_token

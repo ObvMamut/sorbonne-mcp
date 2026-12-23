@@ -1,0 +1,12 @@
+{
+  "sitename": "Example Moodle",
+  "username": "student.one",
+  "firstname": "Sam",
+  "lastname": "Example",
+  "fullname": "Sam Example",
+  "lang": "en",
+  "userid": 42,
+  "siteurl": "https://moodle.example.org",
+  "release": "4.1.5 (Build: 20231113)",
+  "version": "2022112805"
+}

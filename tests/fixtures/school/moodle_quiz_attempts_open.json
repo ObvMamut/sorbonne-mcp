@@ -1,0 +1,6 @@
+{
+  "attempts": [
+    {"id": 903, "quiz": 22, "userid": 42, "attempt": 1, "state": "inprogress", "timestart": 1795600000, "timefinish": 0}
+  ],
+  "warnings": []
+}

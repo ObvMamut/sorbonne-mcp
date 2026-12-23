@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Login</title></head>
+<body>
+<div id="logo"></div>
+<div class="card">
+<div class="alert alert-danger" role="alert"><span trspan="PE5">Wrong credentials</span></div>
+<form id="lformLDAP" action="#" method="post" class="login LDAP">
+  <input id="inProgress" type="hidden" name="inProgress" value="1" />
+  <input type="hidden" name="url" value="aHR0cHM6Ly9zc28uZXhhbXBsZS5vcmcvY2FzL2xvZ2lu" />
+  <input type="hidden" name="timezone" value="" />
+  <input type="hidden" name="lmAuth" value="1_LDAP" />
+  <input type="hidden" name="skin" value="bootstrap" />
+  <div class="input-group">
+    <input name="user" type="text" class="form-control" placeholder="Login" autocomplete="username" />
+  </div>
+  <div class="input-group">
+    <input name="password" type="password" class="form-control" placeholder="Password" autocomplete="current-password" />
+  </div>
+  <button type="submit" class="btn btn-success">Connect</button>
+</form>
+</div>
+</body>
+</html>

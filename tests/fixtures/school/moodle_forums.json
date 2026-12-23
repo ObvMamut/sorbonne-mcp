@@ -1,0 +1,4 @@
+[
+  {"id": 31, "course": 3, "type": "news", "name": "Announcements", "intro": "<p>Course news.</p>", "cmid": 301},
+  {"id": 32, "course": 3, "type": "general", "name": "Questions", "intro": "", "cmid": 302}
+]

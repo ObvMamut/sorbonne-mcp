@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from html import escape
 from html.parser import HTMLParser
 
 _SPACES = re.compile(r"\s+")
@@ -76,6 +77,14 @@ def html_to_text(text: str) -> str:
     parser.feed(text)
     parser.close()
     return parser.text()
+
+
+def text_to_html(text: str) -> str:
+    """Plain text as HTML paragraphs, with nothing in it read as markup."""
+    paragraphs = [p.strip("\n") for p in re.split(r"\n\s*\n", text.replace("\r\n", "\n"))]
+    return "\n".join(
+        f"<p>{escape(p, quote=False).replace(chr(10), '<br>')}</p>" for p in paragraphs if p.strip()
+    )
 
 
 def wrap_untrusted(source: str, text: str) -> str:

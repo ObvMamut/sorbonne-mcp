@@ -1,0 +1,41 @@
+# Named, because another project deployed from a folder called "deploy" would share its name.
+name: sorbonne-mcp
+
+services:
+  sorbonne-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        APP_UID: ${APP_UID:?set APP_UID in deploy.env}
+        APP_GID: ${APP_GID:?set APP_GID in deploy.env}
+    image: sorbonne-mcp:local
+    container_name: sorbonne-mcp
+    restart: unless-stopped
+    init: true
+    # The NAS itself only: Tailscale, running on the NAS, passes its devices on to this address.
+    ports:
+      - "127.0.0.1:8790:8790"
+    environment:
+      SORBONNE_MCP_URL: ${SORBONNE_MCP_URL:?set SORBONNE_MCP_URL in deploy.env}
+    volumes:
+      - ${DATA_DIR:?}:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${MEM_LIMIT:?set MEM_LIMIT in deploy.env}
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8790/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3

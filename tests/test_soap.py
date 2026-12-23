@@ -1,83 +1,100 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 
-from sorbonne_mcp.soap import SoapClient
-from sorbonne_mcp.zimbra import ZimbraAuthError, ZimbraError
-
-LOGIN = {"Body": {"AuthResponse": {"authToken": [{"_content": "tok-1"}], "lifetime": 1000}}}
+from sorbonne_mcp.soap import ZimbraAuthError, ZimbraError, ZimbraNetworkError
+from tests.zcs import HOST, USER, Zcs, fault
 
 
-def _fault(code: str) -> httpx.Response:
-    fault = {"Reason": {"Text": "server text"}, "Detail": {"Error": {"Code": code}}}
-    return httpx.Response(500, json={"Body": {"Fault": fault}})
-
-
-class Server:
-    def __init__(self, *answers: object) -> None:
-        self.answers = list(answers)
-        self.bodies: list[dict[str, dict[str, dict[str, object]]]] = []
-        self.urls: list[str] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.urls.append(str(request.url))
-        self.bodies.append(json.loads(request.content))
-        answer = self.answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
-
-    def client(self) -> SoapClient:
-        http = httpx.AsyncClient(transport=httpx.MockTransport(self))
-        return SoapClient("mail.example.org", http)
-
-
-async def test_login_then_call() -> None:
-    server = Server(LOGIN, {"Body": {"GetFolderResponse": {"folder": [{"id": "1"}]}}})
-    client = server.client()
-    await client.login("me@school.example", "pw-SECRET")
-    assert await client.call("GetFolder", {"depth": 1}) == {"folder": [{"id": "1"}]}
-    assert server.urls == ["https://mail.example.org/service/soap"] * 2
-    auth = server.bodies[0]["Body"]["AuthRequest"]
-    assert auth["account"] == {"by": "name", "_content": "me@school.example"}
+async def test_the_first_call_signs_in_and_later_ones_reuse_the_session() -> None:
+    server = Zcs()
+    soap = server.soap()
+    await soap.call("GetFolder", {"depth": 1})
+    await soap.call("GetFolder", {})
+    assert server.logins == 1
+    assert {str(r.url) for r in server.requests} == {f"https://{HOST}/service/soap"}
+    auth = json.loads(server.requests[0].content)["Body"]["AuthRequest"]
+    assert auth["account"] == {"by": "name", "_content": USER}
     assert auth["password"] == {"_content": "pw-SECRET"}
-    context = server.bodies[1]["Header"]["context"]
-    assert context["authToken"] == {"_content": "tok-1"}
-    assert server.bodies[1]["Body"] == {"GetFolderRequest": {"_jsns": "urn:zimbraMail", "depth": 1}}
+    second = json.loads(server.requests[1].content)
+    assert second["Header"]["context"]["authToken"] == {"_content": "tok-1"}
+    assert second["Body"] == {"GetFolderRequest": {"_jsns": "urn:zimbraMail", "depth": 1}}
 
 
-async def test_a_wrong_password_is_an_auth_error() -> None:
+@pytest.mark.parametrize("code", ["service.AUTH_EXPIRED", "service.AUTH_REQUIRED"])
+async def test_an_expired_session_signs_in_again_once(code: str) -> None:
+    server = Zcs(NoOp=[fault(code), {"ok": 1}])
+    assert await server.soap().call("NoOp", {}) == {"ok": 1}
+    assert server.logins == 2 and len(server.sent) == 2
+    server = Zcs(NoOp=[fault(code), fault(code)])
+    with pytest.raises(ZimbraError, match="session"):
+        await server.soap().call("NoOp", {})
+    assert len(server.sent) == 2
+
+
+async def test_a_wrong_password_is_seen_by_the_guard_that_lent_it() -> None:
+    server = Zcs(Auth=fault("account.AUTH_FAILED"))
+    seen: list[BaseException] = []
+
+    @asynccontextmanager
+    async def guard() -> AsyncIterator[str]:
+        try:
+            yield "pw"
+        except ZimbraAuthError as exc:
+            seen.append(exc)
+            raise
+
+    server.password = guard
     with pytest.raises(ZimbraAuthError):
-        await Server(_fault("account.AUTH_FAILED")).client().login("me", "pw")
+        await server.soap().call("NoOp", {})
+    assert len(seen) == 1 and server.logins == 1 and server.sent == []
 
 
 @pytest.mark.parametrize(
     ("answer", "text"),
     [
-        (_fault("mail.NO_SUCH_MSG"), "zimbra: mail.NO_SUCH_MSG"),
-        (_fault("bad <b>text</b>"), "zimbra: unknown fault"),
+        (fault("mail.NO_SUCH_MSG"), "zimbra: mail.NO_SUCH_MSG"),
+        (fault("bad <b>text</b>"), "zimbra: unknown fault"),
         (httpx.Response(404, text="nope"), "zimbra: http 404"),
         (httpx.Response(200, text="<html>"), "zimbra: bad response"),
         (httpx.Response(200, json=[1]), "zimbra: bad response"),
-        ({"Body": {}}, "zimbra: bad response"),
-        (httpx.ConnectError("pw-SECRET"), "zimbra: network"),
-        (
-            {"Body": {"AuthResponse": {"twoFactorAuthRequired": {"_content": True}}}},
-            "zimbra: two-factor login required",
-        ),
+        (httpx.Response(200, json={"Body": {}}), "zimbra: bad response"),
+        ({"twoFactorAuthRequired": {"_content": True}}, "zimbra: two-factor login required"),
     ],
 )
 async def test_failures_have_fixed_texts(answer: object, text: str) -> None:
+    server = Zcs(Auth=answer)  # type: ignore[arg-type]
     with pytest.raises(ZimbraError) as info:
-        await Server(answer).client().login("me", "pw")
+        await server.soap().call("NoOp", {})
     assert str(info.value) == text and not isinstance(info.value, ZimbraAuthError)
 
 
-async def test_a_call_before_login_is_a_bug() -> None:
-    server = Server()
-    with pytest.raises(RuntimeError):
-        await server.client().call("GetFolder", {})
-    assert server.urls == []
+async def test_a_network_failure_is_its_own_kind_and_is_not_retried() -> None:
+    server = Zcs(SendMsg=httpx.ReadTimeout("pw-SECRET"))
+    with pytest.raises(ZimbraNetworkError) as info:
+        await server.soap().call("SendMsg", {})
+    assert "pw-SECRET" not in repr(info.value) and len(server.sent) == 1
+
+
+async def test_upload_returns_the_attachment_id() -> None:
+    server = Zcs()
+    assert await server.soap().upload('no"te é.pdf', b"%PDF") == "aid-1"
+    request = server.requests[-1]
+    assert request.url.path == "/service/upload" and request.headers["cookie"].endswith("tok-1")
+    disposition, content = server.uploads[0]
+    assert content == b"%PDF"
+    # Zimbra's own web client writes characters beyond ASCII this way.
+    assert disposition == 'attachment; filename="no_te &#233;.pdf"'
+
+
+async def test_download_uses_the_session_cookie_not_the_url() -> None:
+    server = Zcs()
+    assert await server.soap().download("4221", "2") == b"%PDF-1.4"
+    request = server.requests[-1]
+    assert dict(request.url.params) == {"auth": "co", "id": "4221", "part": "2"}
+    assert request.headers["cookie"] == "ZM_AUTH_TOKEN=tok-1" and "tok-1" not in str(request.url)

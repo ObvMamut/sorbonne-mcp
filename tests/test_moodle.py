@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from sorbonne_mcp.moodle import (
-    ALLOWED_FUNCTIONS,
     Assignment,
     Course,
     Discussion,
@@ -61,16 +60,13 @@ def _client(
     return MoodleClient(http, BASE, TOKEN), server, http
 
 
-async def test_disallowed_function_never_sends() -> None:
+@pytest.mark.parametrize("name", ["", "core_user/x", "core user", "Core", "x" * 101, "a&b"])
+async def test_an_odd_function_name_never_sends(name: str) -> None:
     client, server, http = _client()
     async with http:
-        with pytest.raises(ValueError, match="moodle function not allowed"):
-            await client.call("core_user_update_users")
+        with pytest.raises(MoodleError, match="bad_function"):
+            await client.call(name)
     assert server.requests == []
-
-
-def test_allowlist_is_read_only() -> None:
-    assert all("_get_" in fn for fn in ALLOWED_FUNCTIONS)
 
 
 async def test_call_posts_token_in_the_body_never_the_url() -> None:
@@ -554,7 +550,7 @@ def test_url_helpers() -> None:
 async def test_reserved_params_cannot_change_what_is_sent(params: dict[str, str]) -> None:
     client, server, http = _client({"core_webservice_get_site_info": _fixture("site_info")})
     async with http:
-        with pytest.raises(ValueError, match="moodle reserved parameter"):
+        with pytest.raises(MoodleError, match="reserved_parameter"):
             await client.call("core_webservice_get_site_info", **params)
     assert server.requests == []
 
@@ -586,6 +582,6 @@ async def test_similar_looking_param_names_are_allowed() -> None:
 async def test_odd_param_keys_are_rejected_before_any_request(key: str) -> None:
     client, server, http = _client({"core_webservice_get_site_info": _fixture("site_info")})
     async with http:
-        with pytest.raises(ValueError, match="moodle bad parameter"):
+        with pytest.raises(MoodleError, match="bad_parameter"):
             await client.call("core_webservice_get_site_info", **{key: "core_user_update_users"})
     assert server.requests == []

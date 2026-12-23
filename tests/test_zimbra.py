@@ -1,688 +1,377 @@
 from __future__ import annotations
 
-import imaplib
-import re
-import ssl
-from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta, timezone
-from email.message import EmailMessage
-from pathlib import Path
-from typing import Any
+from datetime import UTC, date, datetime
 
-import httpx
 import pytest
 
-from sorbonne_mcp import zimbra
-from sorbonne_mcp.config import ZimbraSettings
-from sorbonne_mcp.zimbra import (
-    ReadOnlyImap,
-    ZimbraAuthError,
-    ZimbraClient,
-    ZimbraError,
-)
+from sorbonne_mcp.soap import ZimbraError
+from sorbonne_mcp.zimbra import Draft
+from tests.zcs import MAIL, USER, Zcs
 
-FIXTURES = Path(__file__).parent / "fixtures" / "school"
-HOST = "mail.school.example"
-USER = "student@etu.school.example"
-PASSWORD = "pw-SECRET-1"
-SETTINGS = ZimbraSettings(host=HOST, user=USER)
-ALLOWED_COMMANDS = {"login", "list", "select", "uid search", "uid fetch", "logout"}
+ALIAS = "sam.example@school.example"
 
 
-def _eml(name: str) -> bytes:
-    return (FIXTURES / f"mail_{name}.eml").read_bytes()
+async def test_folders_come_with_their_paths_and_unread_counts() -> None:
+    folders = await Zcs().client().folders()
+    assert [(f.path, f.unread) for f in folders if f.kind == "message"] == [
+        ("/Inbox", 3),
+        ("/Sent", 0),
+        ("/Cours", 0),
+        ("/Cours/L1", 0),
+    ]
 
 
-class FakeImap:
-    """Stands in for imaplib.IMAP4_SSL: serves a dict of uid -> raw message and records commands."""
-
-    def __init__(
-        self,
-        mails: dict[int, bytes],
-        *,
-        seen: frozenset[int] = frozenset(),
-        folders: tuple[object, ...] = (),
-        sizes: dict[int, int] | None = None,
-        internal: str = "01-Dec-2026 10:00:00 +0100",
-    ) -> None:
-        self.mails = mails
-        self.seen = seen
-        self.folders = folders
-        self.selected: list[str] = []
-        self.sizes = sizes or {}
-        self.internal = internal
-        self.commands: list[str] = []
-        self.select_readonly: list[object] = []
-        self.fetch_specs: list[str] = []
-        self.search_args: list[tuple[str, ...]] = []
-        # imaplib's literal: sent after the next command's arguments, then cleared.
-        self.literal: bytes | None = None
-        self.search_literals: list[bytes] = []
-        self.login_error: Exception | None = None
-        self.search_error: Exception | None = None
-        self.fetch_error: Exception | None = None
-        self.logout_error: Exception | None = None
-        self.opened: list[tuple[str, int, float]] = []
-        self.contexts: list[ssl.SSLContext] = []
-
-    def factory(
-        self, host: str, port: int, *, ssl_context: ssl.SSLContext, timeout: float
-    ) -> FakeImap:
-        self.opened.append((host, port, timeout))
-        self.contexts.append(ssl_context)
-        return self
-
-    def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
-        self.commands.append("login")
-        if self.login_error is not None:
-            raise self.login_error
-        return "OK", [b"logged in"]
-
-    def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
-        self.commands.append("select")
-        self.select_readonly.append(readonly)
-        self.selected.append(mailbox)
-        assert readonly is True
-        return "OK", [str(len(self.mails)).encode()]
-
-    def list(self) -> tuple[str, list[Any]]:
-        self.commands.append("list")
-        return "OK", [*self.folders]
-
-    def logout(self) -> tuple[str, list[bytes]]:
-        self.commands.append("logout")
-        assert self.literal is None  # a literal never rides on another command
-        if self.logout_error is not None:
-            raise self.logout_error
-        return "BYE", [b"bye"]
-
-    def uid(self, command: str, *args: str) -> tuple[str, list[Any]]:
-        self.commands.append(f"uid {command.lower()}")
-        if command == "SEARCH":
-            return self._search(args)
-        assert command == "FETCH"
-        assert self.literal is None  # a literal never rides on another command
-        return self._fetch(*args)
-
-    def _search(self, args: tuple[str, ...]) -> tuple[str, list[Any]]:
-        if self.search_error is not None:
-            raise self.search_error
-        self.search_args.append(args)
-        result = sorted(self.mails)
-        words = list(args)
-        if words[0] == "CHARSET":
-            assert words[1] == "UTF-8" and words[-1] == "TEXT" and self.literal is not None
-            needle, self.literal = self.literal, None  # sent with this command, then cleared
-            self.search_literals.append(needle)
-            result = [u for u in result if needle in self.mails[u]]
-        if "UNSEEN" in words:
-            result = [u for u in result if u not in self.seen]
-        assert self.literal is None
-        return "OK", [" ".join(str(u) for u in result).encode()]
-
-    def _fetch(self, message_set: str, spec: str) -> tuple[str, list[Any]]:
-        if self.fetch_error is not None:
-            raise self.fetch_error
-        assert "PEEK" in spec
-        self.fetch_specs.append(spec)
-        data: list[Any] = []
-        for uid in (int(u) for u in message_set.split(",")):
-            raw = self.mails.get(uid)
-            if raw is None:
-                continue
-            head, _, body = raw.partition(b"\n\n")
-            if spec.startswith("(BODY.PEEK[HEADER.FIELDS"):
-                size = self.sizes.get(uid, len(raw))
-                fields = b"\r\n".join(
-                    line
-                    for line in head.split(b"\n")
-                    if line.split(b":")[0].lower() in (b"from", b"subject", b"date")
-                    or line.startswith((b" ", b"\t"))
-                )
-                payload = fields + b"\r\n\r\n"
-                flags = "\\Seen" if uid in self.seen else ""
-                meta = (
-                    f"{uid} (UID {uid} RFC822.SIZE {size} "
-                    f'INTERNALDATE "{self.internal}" FLAGS ({flags}) '
-                    f"BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {{{len(payload)}}}"
-                ).encode()
-                data.append((meta, payload))
-                data.append(b")")
-            elif spec == "(BODY.PEEK[])":
-                data.append((f"{uid} (UID {uid} BODY[] {{{len(raw)}}}".encode(), raw))
-                data.append(b")")
-            else:
-                assert spec == "(BODY.PEEK[]<0.200000>)", spec
-                first = raw[:200_000]  # the start of the whole message, headers included
-                data.append((f"{uid} (UID {uid} BODY[]<0> {{{len(first)}}}".encode(), first))
-                data.append(b")")
-        return "OK", data
+async def test_search_passes_the_query_on_and_reads_the_summary() -> None:
+    server = Zcs(Search={"m": [MAIL], "more": True})
+    found, more = await server.client().search("from:prof is:unread", 20, 40)
+    sent = server.last("Search")
+    assert sent["query"] == {"_content": "from:prof is:unread"}
+    assert (sent["types"], sent["limit"], sent["offset"]) == ("message", 20, 40)
+    assert more is True
+    (mail,) = found
+    assert (mail.id, mail.subject, mail.unread) == ("4221", "Oral exam", True)
+    assert [a.email for a in mail.sender] == ["prof@school.example"]
+    assert mail.date == datetime.fromtimestamp(1797925715, UTC)
 
 
-@pytest.fixture
-def make_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[ZimbraClient, FakeImap]]:
-    def make(mails: dict[int, bytes] | None = None, **kw: Any) -> tuple[ZimbraClient, FakeImap]:
-        fake = FakeImap(mails if mails is not None else {1: _eml("plain")}, **kw)
-        monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-        http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
-        return ZimbraClient(SETTINGS, PASSWORD, http), fake
-
-    return make
+async def test_message_text_and_attachments() -> None:
+    server = Zcs(GetMsg={"m": [MAIL]})
+    mail = await server.client().message("4221")
+    assert "read" not in server.last("GetMsg")["m"]  # reading must not mark it as read
+    assert mail.text == "Monday at 10."
+    assert [(a.part, a.name, a.size) for a in mail.attachments] == [("2", "plan.pdf", 8)]
+    assert mail.message_id == "<m1@school.example>" and mail.is_invitation is False
 
 
-# --- read-only proof ---------------------------------------------------------------------------
+async def test_a_message_with_only_html_becomes_text() -> None:
+    html = {"part": "1", "ct": "text/html", "body": True, "content": "<p>Hi <b>you</b></p>"}
+    server = Zcs(GetMsg={"m": [{**MAIL, "mp": [html], "inv": [{"comp": []}]}]})
+    mail = await server.client().message("4221")
+    assert mail.text == "Hi you" and mail.attachments == () and mail.is_invitation is True
 
 
-def test_write_commands_unreachable() -> None:
-    for name in ("store", "append", "expunge", "copy", "move", "uid_store", "uid", "select"):
-        assert not hasattr(ReadOnlyImap, name), name
-    assert not hasattr(ReadOnlyImap, "__getattr__")
+@pytest.mark.parametrize("bad", ["", "1,2", "a b", "../1", "1" * 100])
+async def test_an_odd_id_sends_nothing(bad: str) -> None:
+    server = Zcs()
+    with pytest.raises(ZimbraError, match="id"):
+        await server.client().message(bad)
+    with pytest.raises(ZimbraError, match="id"):
+        await server.client().act(["4221", bad], "delete")
+    assert server.requests == []
 
 
-async def test_message_uses_only_read_commands(make_client: Any) -> None:
-    client, fake = make_client({1: _eml("plain")})
-    await client.message(1)
-    assert set(fake.commands) <= ALLOWED_COMMANDS
-    assert fake.commands[0] == "login"
-    assert fake.commands[-1] == "logout"
-    assert fake.fetch_specs
-    assert all("PEEK" in spec for spec in fake.fetch_specs)
-    assert fake.opened == [(HOST, 993, 20)]
+async def test_send() -> None:
+    server = Zcs(SendMsg={"m": [{"id": "9"}]})
+    draft = Draft(
+        to=["Prof Exemple <prof@school.example>"],
+        cc=["b@school.example"],
+        bcc=["c@school.example"],
+        subject="Hello",
+        body="Dear <prof>,",
+        files=[("a.pdf", b"1"), ("b.pdf", b"2")],
+    )
+    await server.client().send(draft)
+    assert server.last("SendMsg")["m"] == {
+        "e": [
+            {"t": "t", "a": "prof@school.example", "p": "Prof Exemple"},
+            {"t": "c", "a": "b@school.example"},
+            {"t": "b", "a": "c@school.example"},
+        ],
+        "su": {"_content": "Hello"},
+        "mp": [{"ct": "text/plain", "content": {"_content": "Dear <prof>,"}}],
+        "attach": {"aid": "aid-1,aid-2"},
+    }
 
 
-async def test_connection_verifies_the_server_certificate(make_client: Any) -> None:
-    client, fake = make_client()
-    await client.search("", 1)
-    (context,) = fake.contexts
-    assert context.check_hostname is True
-    assert context.verify_mode == ssl.CERT_REQUIRED
+@pytest.mark.parametrize("address", ["", "prof", "a@b\r\nBcc: x@y.z", "a@b.c, d@e.f", "@x.y"])
+async def test_a_bad_address_sends_nothing(address: str) -> None:
+    server = Zcs()
+    with pytest.raises(ZimbraError, match="address"):
+        await server.client().send(Draft(to=[address], subject="s", body="b"))
+    assert server.requests == []
+
+
+async def test_a_mail_needs_a_recipient() -> None:
+    with pytest.raises(ZimbraError, match="recipient"):
+        await Zcs().client().send(Draft(to=[], subject="s", body="b"))
+
+
+async def test_reply_goes_to_the_sender_and_keeps_the_thread() -> None:
+    server = Zcs(GetMsg={"m": [MAIL]}, SendMsg={"m": [{"id": "9"}]})
+    recipients = await server.client().reply("4221", "Thanks!", everyone=False, files=[])
+    sent = server.last("SendMsg")["m"]
+    assert recipients == ["prof@school.example"]
+    assert [(e["t"], e["a"]) for e in sent["e"]] == [("t", "prof@school.example")]
+    assert (sent["origid"], sent["rt"]) == ("4221", "r")
+    assert sent["irt"] == {"_content": "<m1@school.example>"}
+    assert sent["su"] == {"_content": "Re: Oral exam"}
+    text = sent["mp"][0]["content"]["_content"]
+    assert text.startswith("Thanks!\n\n") and "> Monday at 10." in text
+
+
+async def test_reply_all_leaves_the_user_out_and_obeys_reply_to() -> None:
+    mail = {**MAIL, "su": "RE: x", "e": [*MAIL["e"], {"t": "r", "a": "list@school.example"}]}
+    server = Zcs(GetMsg={"m": [mail]}, SendMsg={"m": [{"id": "9"}]})
+    await server.client().reply("4221", "ok", everyone=True, files=[])
+    sent = server.last("SendMsg")["m"]
+    assert [(e["t"], e["a"]) for e in sent["e"]] == [
+        ("t", "list@school.example"),
+        ("t", "peer@school.example"),
+        ("c", "office@school.example"),
+    ]
+    assert USER not in str(sent["e"]) and sent["su"] == {"_content": "RE: x"}
+
+
+async def test_a_sender_name_with_a_comma_can_be_answered() -> None:
+    mail = {**MAIL, "e": [{"t": "f", "a": "jd@school.example", "p": "DUPONT, Jean"}]}
+    server = Zcs(GetMsg={"m": [mail]}, SendMsg={"m": [{"id": "9"}]})
+    await server.client().reply("4221", "ok", everyone=False, files=[])
+    assert server.last("SendMsg")["m"]["e"] == [
+        {"t": "t", "a": "jd@school.example", "p": "DUPONT, Jean"}
+    ]
+
+
+@pytest.mark.parametrize("aliases", ["Sam.Example@school.example", ["x@y.example", ALIAS]])
+async def test_the_users_other_addresses_are_the_user_too(aliases: object) -> None:
+    people = [{"t": "f", "a": "prof@school.example"}, {"t": "t", "a": ALIAS}]
+    mine = [{"t": "f", "a": ALIAS}, {"t": "t", "a": "prof@school.example"}]
+    server = Zcs(
+        GetInfo={"name": USER, "attrs": {"_attrs": {"zimbraMailAlias": aliases}}},
+        GetMsg=[{"m": [{**MAIL, "e": people}]}, {"m": [{**MAIL, "e": mine}]}],
+        SendMsg={"m": [{"id": "9"}]},
+    )
+    client = server.client()
+    for _ in range(2):
+        reached = await client.reply("4221", "ok", everyone=True, files=[])
+        assert reached == ["prof@school.example"]
+    assert [name for name, _ in server.sent].count("GetInfo") == 1
+
+
+async def test_a_note_to_oneself_can_be_answered() -> None:
+    mail = {**MAIL, "e": [{"t": "f", "a": USER}, {"t": "t", "a": USER}]}
+    server = Zcs(GetMsg={"m": [mail]}, SendMsg={"m": [{"id": "9"}]})
+    assert await server.client().reply("4221", "ok", everyone=False, files=[]) == [USER]
+
+
+async def test_replying_to_a_mail_the_user_sent_goes_to_its_recipients() -> None:
+    mine = {**MAIL, "e": [{"t": "f", "a": USER}, {"t": "t", "a": "prof@school.example"}]}
+    server = Zcs(GetMsg={"m": [mine]}, SendMsg={"m": [{"id": "9"}]})
+    assert await server.client().reply("4221", "ps", everyone=False, files=[]) == [
+        "prof@school.example"
+    ]
+
+
+async def test_forward_carries_the_text_and_the_attachments() -> None:
+    server = Zcs(GetMsg={"m": [MAIL]}, SendMsg={"m": [{"id": "9"}]})
+    await server.client().forward("4221", ["peer@school.example"], "FYI")
+    sent = server.last("SendMsg")["m"]
+    assert (sent["origid"], sent["rt"]) == ("4221", "w")
+    assert sent["attach"] == {"mp": [{"mid": "4221", "part": "2"}]}
+    assert sent["su"] == {"_content": "Fwd: Oral exam"} and "irt" not in sent
+    assert "Monday at 10." in sent["mp"][0]["content"]["_content"]
+
+
+async def test_drafts_are_saved_replaced_and_sent() -> None:
+    server = Zcs(SaveDraft={"m": [{"id": "77"}]}, SendMsg={"m": [{"id": "9"}]})
+    client = server.client()
+    draft = Draft(to=[], subject="s", body="b")  # a draft may have no recipient yet
+    assert await client.save_draft(draft) == "77"
+    assert "id" not in server.last("SaveDraft")["m"]
+    assert await client.save_draft(draft, "77") == "77"
+    assert server.last("SaveDraft")["m"]["id"] == "77"
 
 
 @pytest.mark.parametrize(
-    "spec",
+    ("action", "op"),
     [
-        "(BODY[])",
-        "(RFC822)",
-        "(RFC822.SIZE)",
-        "(FLAGS)",
-        "(BODY.PEEK[]) (BODY[])",
-        "BODY.PEEK[]",
-        "(BODY.PEEK[] BODY[TEXT])",
+        ("read", "read"),
+        ("unread", "!read"),
+        ("flag", "flag"),
+        ("unflag", "!flag"),
+        ("trash", "trash"),
+        ("delete", "delete"),
     ],
 )
-def test_non_peek_fetch_is_refused_before_any_command(
-    monkeypatch: pytest.MonkeyPatch, spec: str
-) -> None:
-    fake = FakeImap({1: _eml("plain")})
-    monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-    imap = ReadOnlyImap(HOST)
-    with pytest.raises(ValueError, match="imap fetch must peek"):
-        imap._fetch("1", spec)
-    assert fake.commands == []
-
-
-async def test_examine_is_readonly(make_client: Any) -> None:
-    client, fake = make_client()
-    await client.search("", 1)
-    assert fake.select_readonly == [True]
-
-
-# --- errors ------------------------------------------------------------------------------------
-
-
-async def test_login_failure_is_auth_error_without_password(make_client: Any) -> None:
-    client, fake = make_client()
-    fake.login_error = imaplib.IMAP4.error(f"[AUTHENTICATIONFAILED] bad {PASSWORD}")
-    with pytest.raises(ZimbraAuthError) as info:
-        await client.search("", 1)
-    assert str(info.value) == "zimbra: login rejected"
-    assert PASSWORD not in repr(info.value)
-    assert info.value.__cause__ is None and info.value.__suppress_context__
-    assert fake.commands[-1] == "logout"
-
-
-async def test_login_with_unencodable_password_does_not_leak_it(make_client: Any) -> None:
-    client, fake = make_client()
-    fake.login_error = UnicodeEncodeError("ascii", PASSWORD, 0, 1, "ordinal not in range")
-    with pytest.raises(ZimbraError) as info:
-        await client.search("", 1)
-    assert str(info.value) == "zimbra: imap login"
-    assert PASSWORD not in repr(info.value)
-    assert info.value.__cause__ is None and info.value.__suppress_context__
-
-
-@pytest.mark.parametrize("attr", ["search_error", "fetch_error"])
-async def test_other_imap_errors_have_fixed_text(make_client: Any, attr: str) -> None:
-    client, fake = make_client()
-    setattr(fake, attr, imaplib.IMAP4.error(f"server text {PASSWORD}"))
-    with pytest.raises(ZimbraError) as info:
-        await client.search("", 5)
-    assert str(info.value) in {"zimbra: imap search", "zimbra: imap fetch"}
-    assert PASSWORD not in repr(info.value) and "server text" not in str(info.value)
-    assert info.value.__cause__ is None and info.value.__suppress_context__
-    assert fake.commands[-1] == "logout"
-
-
-@pytest.mark.parametrize(
-    "exc", [OSError("boom"), TimeoutError("slow"), ssl.SSLError("tls " + PASSWORD)]
-)
-async def test_network_errors_are_fixed_text(make_client: Any, exc: Exception) -> None:
-    client, fake = make_client()
-    fake.search_error = exc
-    with pytest.raises(ZimbraError) as info:
-        await client.search("", 5)
-    assert str(info.value) == "zimbra: network"
-    assert PASSWORD not in repr(info.value)
-    assert info.value.__cause__ is None and info.value.__suppress_context__
-    assert not isinstance(info.value, ZimbraAuthError)
-
-
-async def test_connect_failure_is_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(host: str, port: int, *, ssl_context: ssl.SSLContext, timeout: float) -> Any:
-        raise ConnectionRefusedError("no")
-
-    monkeypatch.setattr(zimbra, "_imap_factory", refuse)
-    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
-    client = ZimbraClient(SETTINGS, PASSWORD, http)
-    with pytest.raises(ZimbraError, match=r"^zimbra: network$"):
-        await client.search("", 1)
-
-
-async def test_logout_failure_neither_raises_nor_masks(make_client: Any) -> None:
-    client, fake = make_client()
-    fake.logout_error = imaplib.IMAP4.abort("socket error")
-    assert [h.uid for h in await client.search("", 1)] == [1]
-    fake.search_error = imaplib.IMAP4.error("x")
-    fake.logout_error = OSError("gone")
-    with pytest.raises(ZimbraError, match=r"^zimbra: imap search$"):
-        await client.search("", 1)
-
-
-# --- headers -----------------------------------------------------------------------------------
-
-
-def _numbered(n: int) -> dict[int, bytes]:
-    return {u: _eml("plain") for u in range(1, n + 1)}
-
-
-@pytest.mark.parametrize(("asked", "expected"), [(3, 3), (0, 1), (-4, 1), (500, 50)])
-async def test_recent_is_newest_first_and_clamped(
-    make_client: Any, asked: int, expected: int
-) -> None:
-    client, _ = make_client(_numbered(80))
-    headers = await client.search("", asked)
-    assert [h.uid for h in headers] == list(range(80, 80 - expected, -1))
-
-
-async def test_recent_on_empty_mailbox(make_client: Any) -> None:
-    client, _ = make_client({})
-    assert await client.search("", 5) == []
-
-
-async def test_header_fields(make_client: Any) -> None:
-    client, _ = make_client({1: _eml("plain"), 2: _eml("alternative")})
-    first, second = (await client.search("", 50))[::-1]
-    assert first.uid == 1
-    assert first.sender == "Prof Exemple"
-    assert first.sender_addr == "prof@school.example"
-    assert first.subject == "Café room change"
-    assert first.size == len(_eml("plain"))
-    assert first.received == datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
-    assert first.received.utcoffset() == timedelta(0)
-    assert second.sender == "prof@school.example"
-    assert second.subject == "Both parts"
-
-
-async def test_internaldate_with_offset_is_converted_to_utc(make_client: Any) -> None:
-    client, _ = make_client({1: _eml("plain")}, internal=" 1-Dec-2026 23:30:00 -0500")
-    (header,) = (await client.search("", 50))[::-1]
-    assert header.received == datetime(2026, 12, 2, 4, 30, tzinfo=UTC)
-    assert header.received.utcoffset() == timedelta(0)
-
-
-def test_header_subject_with_control_characters_is_one_line(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw = b"From: A <a@school.example>\nSubject: line one\n\tline two\nDate: x\n\nbody\n"
-    fake = FakeImap({1: raw})
-    monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-    imap = ReadOnlyImap(HOST)
-    imap.login(USER, PASSWORD)
-    imap.examine("INBOX")
-    (header,) = imap.fetch_headers([1])
-    assert header.subject == "line one line two"
-    assert "\n" not in header.subject
-    assert header.received == datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
-
-
-# --- search ------------------------------------------------------------------------------------
-
-
-def _mail(subject: str, body: str) -> bytes:
-    return (
-        f"From: Prof Exemple <prof@school.example>\nSubject: {subject}\n"
-        f"Date: Tue, 01 Dec 2026 10:00:00 +0100\nContent-Type: text/plain; charset=utf-8\n\n"
-        f"{body}\n"
-    ).encode()
-
-
-async def test_search_sends_the_query_as_a_literal(make_client: Any) -> None:
-    client, fake = make_client(
-        {1: _mail("Agenda", "La réunion est lundi."), 2: _mail("Other", "Rien de neuf.")}
-    )
-    headers = await client.search("réunion", 10)
-    assert [h.uid for h in headers] == [1]
-    assert headers[0].subject == "Agenda"
-    # The query is never part of the command line: only the literal carries it.
-    assert fake.search_args == [("CHARSET", "UTF-8", "ALL", "TEXT")]
-    assert fake.search_literals == ["réunion".encode()]
-    assert fake.literal is None
-    assert set(fake.commands) <= ALLOWED_COMMANDS
-    assert fake.commands[0] == "login" and fake.commands[-1] == "logout"
-    assert fake.select_readonly == [True]
-    assert fake.fetch_specs and all("PEEK" in spec for spec in fake.fetch_specs)
-
-
-@pytest.mark.parametrize(
-    ("asked", "expected"),
-    [(3, [30, 28, 26]), (0, [30]), (-2, [30]), (500, list(range(30, 0, -2)))],
-)
-async def test_search_newest_first_capped(
-    make_client: Any, asked: int, expected: list[int]
-) -> None:
-    mails = {u: _mail(f"Mail {u}", "oral" if u % 2 == 0 else "written") for u in range(1, 31)}
-    client, _ = make_client(mails)
-    assert [h.uid for h in await client.search("oral", asked)] == expected
-
-
-async def test_search_without_a_match_fetches_nothing(make_client: Any) -> None:
-    client, fake = make_client({1: _mail("Agenda", "Nothing here.")})
-    assert await client.search("absent", 10) == []
-    assert fake.fetch_specs == []
-    assert fake.commands[-1] == "logout"
-
-
-@pytest.mark.parametrize(
-    "query", ["exam\r\nA1 LOGOUT", "", "a" * 101, "exam\x00", "tab\there", "hidden\u202e"]
-)
-def test_search_text_refuses_crlf_before_any_command(
-    monkeypatch: pytest.MonkeyPatch, query: str
-) -> None:
-    fake = FakeImap({1: _eml("plain")})
-    monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-    imap = ReadOnlyImap(HOST)
-    with pytest.raises(ValueError, match=r"^imap search query rejected$"):
-        imap.search_text(query)
-    assert fake.commands == [] and fake.literal is None
-
-
-def test_search_text_takes_up_to_100_characters(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeImap({1: _mail("Long", "é" * 100)})
-    monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-    imap = ReadOnlyImap(HOST)
-    imap.login(USER, PASSWORD)
-    imap.examine("INBOX")
-    assert imap.search_text("é" * 100) == [1]
-    assert fake.search_literals == [("é" * 100).encode()]
-    imap.logout()
-
-
-def test_search_text_clears_the_literal_when_the_search_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = FakeImap({1: _eml("plain")})
-    monkeypatch.setattr(zimbra, "_imap_factory", fake.factory)
-    imap = ReadOnlyImap(HOST)
-    fake.search_error = imaplib.IMAP4.error("bad state")  # raised before imaplib sends anything
-    with pytest.raises(ZimbraError, match=r"^zimbra: imap search$"):
-        imap.search_text("exam")
-    assert fake.literal is None  # it cannot ride on the LOGOUT that follows
-    imap.logout()
-
-
-# --- messages ----------------------------------------------------------------------------------
-
-
-async def test_message_prefers_plain_then_html(make_client: Any) -> None:
-    client, _ = make_client({1: _eml("alternative"), 2: _eml("html_only")})
-    both = await client.message(1)
-    assert both.text == "Plain version wins."
-    assert both.header.uid == 1 and both.header.subject == "Both parts"
-    assert both.to == "student@etu.school.example"
-    html = await client.message(2)
-    assert html.text == "First line\nSecond line"
-    assert "color" not in html.text
-
-
-async def test_message_caps_text_and_lists_attachments(make_client: Any) -> None:
-    long_body = "word " * 10_000
-    raw = (
-        b"From: prof@school.example\nSubject: Long\nDate: Tue, 01 Dec 2026 10:00:00 +0000\n"
-        b"MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\n" + long_body.encode()
-    )
-    client, _ = make_client({1: raw, 2: _eml("attachment")})
-    capped = await client.message(1)
-    assert len(capped.text) == zimbra.MAX_TEXT_CHARS
-    assert capped.truncated_chars == len(long_body.strip()) - zimbra.MAX_TEXT_CHARS
-    assert capped.attachments == ()
-    att = await client.message(2)
-    assert att.text == "See the attached notes."
-    assert att.truncated_chars == 0
-    assert att.attachments == ("notes.pdf", "extra.txt")
-
-
-async def test_broken_mime_and_unknown_charset_do_not_raise(make_client: Any) -> None:
-    client, _ = make_client({1: _eml("unknown_charset"), 2: _eml("truncated")})
-    odd = await client.message(1)
-    assert odd.header.subject == "Odd charset"
-    assert "Readable anyway." in odd.text
-    cut = await client.message(2)
-    assert cut.header.subject == "Cut short"
-    assert cut.text.startswith("First part survives.")
-
-
-async def test_undecodable_part_is_skipped(make_client: Any) -> None:
-    raw = (
-        b"From: p@school.example\nSubject: Mixed\nDate: Tue, 01 Dec 2026 10:00:00 +0000\n"
-        b"MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n"
-        b"--b\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\n"
-        b"!!!not base64!!!\n--b\nContent-Type: text/plain; charset=utf-8\n\ngood part\n--b--\n"
-    )
-    client, _ = make_client({1: raw})
-    message = await client.message(1)
-    assert "good part" in message.text
-
-
-async def test_huge_message_fetches_partial_text(make_client: Any) -> None:
-    client, fake = make_client({1: _eml("plain")}, sizes={1: 3_000_000})
-    message = await client.message(1)
-    assert fake.fetch_specs[-1] == "(BODY.PEEK[]<0.200000>)"
-    assert "(BODY.PEEK[])" not in fake.fetch_specs
-    assert message.text == "Hello,\n\nThe review moves to room B12."
-    assert message.header.size == 3_000_000
-    assert message.to == USER  # the headers are part of the fetch
-
-
-async def test_huge_multipart_mail_decodes_from_its_first_bytes(make_client: Any) -> None:
-    """A teacher's mail with a big PDF: the text part is base64 and the boundary is in the
-    headers, so the partial fetch must start at the headers."""
-    msg = EmailMessage()
-    msg["From"] = "prof@school.example"
-    msg["To"] = USER
-    msg["Subject"] = "DM 4"
-    msg["Date"] = "Tue, 01 Dec 2026 10:00:00 +0100"
-    text = "Bonjour,\nLe DM 4 est \u00e0 rendre pour vendredi 11 d\u00e9cembre.\nCordialement"
-    msg.set_content(text, cte="base64")
-    msg.add_attachment(
-        b"%PDF" + b"\0" * 3_000_000, maintype="application", subtype="pdf", filename="dm4.pdf"
-    )
-    raw = msg.as_bytes()
-    assert len(raw) > 2_000_000
-    client, fake = make_client({1: raw})
-    message = await client.message(1)
-    assert fake.fetch_specs[-1] == "(BODY.PEEK[]<0.200000>)"
-    assert message.text == text
-    assert message.attachments == ("dm4.pdf",)
-    assert message.to == USER
-    assert message.truncated_chars == 0
-
-
-async def test_missing_message_is_an_imap_fetch_error(make_client: Any) -> None:
-    client, fake = make_client({1: _eml("plain")})
-    with pytest.raises(ZimbraError, match=r"^zimbra: imap fetch$"):
-        await client.message(99)
-    assert fake.commands[-1] == "logout"
-
-
-# --- CalDAV ------------------------------------------------------------------------------------
-
-
-def _caldav_client(handler: Callable[[httpx.Request], httpx.Response]) -> ZimbraClient:
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return ZimbraClient(SETTINGS, PASSWORD, http)
-
-
-START = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
-END = datetime(2026, 12, 31, 12, 30, 5, tzinfo=timezone(timedelta(hours=1)))
-
-
-async def test_caldav_report_returns_calendar_data() -> None:
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(207, content=(FIXTURES / "caldav_report.xml").read_bytes())
-
-    objects = await _caldav_client(handler).calendar_objects(START, END)
-    assert len(objects) == 2
-    assert b"SUMMARY:Exam review session" in objects[0]
-    assert "SUMMARY:Café seminar".encode() in objects[1]
-    (request,) = seen
-    assert request.method == "REPORT"
-    assert request.headers["Depth"] == "1"
-    assert str(request.url) == f"https://{HOST}/dav/student@etu.school.example/Calendar"
-    assert PASSWORD not in str(request.url)
-    assert request.headers["Authorization"].startswith("Basic ")
-    body = request.content.decode()
-    assert "calendar-query" in body
-    assert 'start="20261201T000000Z"' in body
-    assert 'end="20261231T113005Z"' in body
-    assert request.extensions["timeout"]["read"] == 30
-
-
-async def test_caldav_401_is_auth_error() -> None:
-    client = _caldav_client(lambda r: httpx.Response(401, text=PASSWORD))
-    with pytest.raises(ZimbraAuthError) as info:
-        await client.calendar_objects(START, END)
-    assert str(info.value) == "zimbra: login rejected"
-
-
-async def test_caldav_other_status() -> None:
-    client = _caldav_client(lambda r: httpx.Response(503, text="down"))
-    with pytest.raises(ZimbraError, match=r"^zimbra: http 503$") as info:
-        await client.calendar_objects(START, END)
-    assert not isinstance(info.value, ZimbraAuthError)
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        b"<not xml",
-        b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e "boom">]><x>&e;</x>',
-        b"",
-    ],
-)
-async def test_caldav_unparseable_207_is_bad_response(body: bytes) -> None:
-    client = _caldav_client(lambda r: httpx.Response(207, content=body))
-    with pytest.raises(ZimbraError, match=r"^zimbra: bad response$"):
-        await client.calendar_objects(START, END)
-
-
-async def test_caldav_network_error_is_fixed_text() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(f"cannot reach {request.url} {PASSWORD}")
-
-    with pytest.raises(ZimbraError) as info:
-        await _caldav_client(handler).calendar_objects(START, END)
-    assert str(info.value) == "zimbra: network"
-    assert info.value.__cause__ is None and info.value.__suppress_context__
-
-
-async def test_caldav_empty_multistatus_is_empty_list() -> None:
-    body = b'<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"/>'
-    client = _caldav_client(lambda r: httpx.Response(207, content=body))
-    assert await client.calendar_objects(START, END) == []
-
-
-def test_error_texts_are_fixed() -> None:
-    assert str(ZimbraAuthError()) == "zimbra: login rejected"
-    assert re.fullmatch(r"zimbra: [a-z0-9 ]+", str(ZimbraError("zimbra: network")))
-
-
-# --- folders, filters and attachments ----------------------------------------------------------
-
-
-async def test_folders_are_decoded_and_containers_are_left_out(make_client: Any) -> None:
-    client, _ = make_client(
-        folders=(
-            b'(\\HasNoChildren) "/" "INBOX"',
-            b'(\\HasNoChildren) "/" "Envoy&AOk-s"',
-            b'(\\Noselect) "/" "Shared"',
-            b'(\\HasNoChildren) "/" "R&-D"',
-            (b'(\\HasNoChildren) "/" {5}', b'a "b"'),
-            b"",
-        )
-    )
-    assert await client.folders() == ["INBOX", "Envoyés", "R&D", 'a "b"']
-
-
-async def test_a_folder_name_is_encoded_and_quoted(make_client: Any) -> None:
-    client, fake = make_client()
-    await client.search("", 1, folder='Envoyés "x" R&D')
-    assert fake.selected == ['"Envoy&AOk-s \\"x\\" R&-D"']
-    assert fake.select_readonly == [True]
-
-
-@pytest.mark.parametrize("folder", ["", "a\r\nb", "x" * 300])
-async def test_a_bad_folder_name_sends_nothing(make_client: Any, folder: str) -> None:
-    client, fake = make_client()
+async def test_actions(action: str, op: str) -> None:
+    server = Zcs(MsgAction={"action": {"id": "1,2", "op": op}})
+    await server.client().act(["1", "2"], action)
+    assert server.last("MsgAction") == {"action": {"id": "1,2", "op": op}}
+
+
+async def test_move_takes_a_folder_path() -> None:
+    server = Zcs(MsgAction={"action": {"id": "1", "op": "move"}})
+    await server.client().act(["1"], "move", "cours/l1")
+    assert server.last("MsgAction") == {"action": {"id": "1", "op": "move", "l": "301"}}
     with pytest.raises(ZimbraError, match="folder"):
-        await client.search("", 1, folder=folder)
-    assert fake.selected == []
+        await server.client().act(["1"], "move", "Nowhere")
+    with pytest.raises(ZimbraError, match="action"):
+        await server.client().act(["1"], "explode")
 
 
-async def test_filters_go_before_the_text(make_client: Any) -> None:
-    client, fake = make_client({1: _mail("a", "oral"), 2: _mail("b", "oral")}, seen=frozenset({1}))
-    found = await client.search("oral", 10, since=date(2026, 3, 7), unread=True)
-    assert [(h.uid, h.seen) for h in found] == [(2, False)]
-    assert fake.search_args == [("CHARSET", "UTF-8", "UNSEEN", "SINCE", "07-Mar-2026", "TEXT")]
-    assert [(h.uid, h.seen) for h in await client.search("", 10)] == [(2, False), (1, True)]
-    assert fake.search_args[-1] == ("ALL",)
+WEEKLY = {
+    "id": "50",
+    "invId": "50-49",
+    "name": "Analysis",
+    "loc": "Room 12",
+    "recur": True,
+    "isOrg": True,
+    "dur": 7200000,
+    "ptst": "AC",
+    "inst": [
+        {"s": 1798106400000, "ridZ": "20261224T100000Z", "tzo": 3600000},
+        {"s": 1798711200000, "ex": True, "loc": "Room 14", "invId": "50-55", "tzo": 3600000},
+    ],
+}
+HOLIDAY = {
+    "id": "60",
+    "invId": "60-59",
+    "name": "Holiday",
+    "allDay": True,
+    "dur": 86400000,
+    "inst": [{"s": 1798066800000, "tzo": 3600000}],
+}
+BEGIN, END = datetime(2026, 12, 23, tzinfo=UTC), datetime(2027, 1, 6, tzinfo=UTC)
 
 
-async def test_message_carries_the_fields_a_reply_needs(make_client: Any) -> None:
-    raw = (
-        b"From: a@school.example\nTo: b@school.example\nCc: c@school.example\n"
-        b"Reply-To: list@school.example\nMessage-ID: <m1@school.example>\nSubject: s\n\nhi\n"
+async def test_every_occurrence_of_every_calendar() -> None:
+    server = Zcs(Search={"appt": [WEEKLY, HOLIDAY]})
+    holiday, first, second = await server.client().events(BEGIN, END)
+    sent = server.last("Search")
+    assert sent["types"] == "appointment"
+    assert sent["query"] == {"_content": 'inid:"10" or inid:"400"'}
+    assert sent["calExpandInstStart"] == int(BEGIN.timestamp() * 1000)
+    assert (holiday.start, holiday.end) == (date(2026, 12, 24), date(2026, 12, 24))
+    assert first.start == datetime(2026, 12, 24, 10, 0, tzinfo=UTC)
+    assert first.end == datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    assert (first.id, first.location, first.recurring) == ("50-49", "Room 12", True)
+    assert (second.id, second.location) == ("50-55", "Room 14")
+
+
+async def test_create_event() -> None:
+    server = Zcs(CreateAppointment={"invId": "70-69"})
+    created = await server.client().create_event(
+        title="Oral",
+        start=datetime(2027, 1, 5, 9, 0, tzinfo=UTC),
+        end=datetime(2027, 1, 5, 10, 0, tzinfo=UTC),
+        location="B1",
+        description="Bring ID",
+        attendees=["peer@school.example"],
+        repeat="weekly",
+        until=date(2027, 2, 1),
     )
-    client, _ = make_client({1: raw})
-    message = await client.message(1)
-    assert message.cc == "c@school.example"
-    assert message.reply_to == "list@school.example"
-    assert message.message_id == "<m1@school.example>"
+    assert created == "70-69"
+    m = server.last("CreateAppointment")["m"]
+    (comp,) = m["inv"]["comp"]
+    assert comp["s"] == [{"d": "20270105T100000", "tz": "Europe/Paris"}]
+    assert comp["e"] == [{"d": "20270105T110000", "tz": "Europe/Paris"}]
+    assert (comp["name"], comp["loc"], comp["allDay"]) == ("Oral", "B1", "0")
+    assert comp["or"] == {"a": USER}
+    assert [a["a"] for a in comp["at"]] == ["peer@school.example"]
+    rule = comp["recur"][0]["add"][0]["rule"][0]
+    assert rule["freq"] == "WEE" and rule["until"] == [{"d": "20270201"}]
+    assert m["e"] == [{"t": "t", "a": "peer@school.example"}]
+    assert m["mp"][0]["content"]["_content"] == "Bring ID"
 
 
-async def test_attachment_bytes_by_position(make_client: Any) -> None:
-    client, _ = make_client({1: _eml("attachment")})
-    assert (await client.message(1)).attachments == ("notes.pdf", "extra.txt")
-    assert await client.attachment(1, 1) == ("notes.pdf", b"%PDF-1.4\n")
-    name, data = await client.attachment(1, 2)
-    assert name == "extra.txt" and b"attached text" in data
-    with pytest.raises(ZimbraError, match="attachment"):
-        await client.attachment(1, 3)
+async def test_create_an_all_day_event() -> None:
+    server = Zcs(CreateAppointment={"invId": "70-69"})
+    await server.client().create_event(
+        title="Holiday", start=date(2027, 1, 5), end=date(2027, 1, 6)
+    )
+    (comp,) = server.last("CreateAppointment")["m"]["inv"]["comp"]
+    assert comp["allDay"] == "1" and comp["s"] == [{"d": "20270105"}]
+    assert comp["e"] == [{"d": "20270106"}] and "recur" not in comp and "at" not in comp
 
 
-async def test_attachment_of_a_mail_over_the_partial_limit_is_whole(make_client: Any) -> None:
-    client, fake = make_client({1: _eml("attachment")}, sizes={1: 3_000_000})
-    assert await client.attachment(1, 1) == ("notes.pdf", b"%PDF-1.4\n")
-    assert "(BODY.PEEK[])" in fake.fetch_specs
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (datetime(2027, 1, 5, 10, tzinfo=UTC), datetime(2027, 1, 5, 9, tzinfo=UTC)),
+        (date(2027, 1, 5), datetime(2027, 1, 5, 9, tzinfo=UTC)),
+    ],
+)
+async def test_an_event_must_end_after_it_starts(start: datetime, end: datetime) -> None:
+    server = Zcs()
+    with pytest.raises(ZimbraError, match="end"):
+        await server.client().create_event(title="x", start=start, end=end)
+    assert server.requests == []
+
+
+STORED = {
+    "appt": [
+        {
+            "id": "50",
+            "ms": 11,
+            "rev": 12,
+            "inv": [
+                {
+                    "id": 49,
+                    "comp": [
+                        {
+                            "name": "Analysis",
+                            "loc": "Room 12",
+                            "allDay": False,
+                            "s": [{"d": "20261224T110000", "tz": "Europe/Paris", "u": 1}],
+                            "e": [{"d": "20261224T130000", "tz": "Europe/Paris", "u": 2}],
+                            "or": {"a": USER, "url": USER},
+                            "at": [{"a": "peer@school.example", "ptst": "AC", "url": "x"}],
+                            "recur": [{"add": [{"rule": [{"freq": "WEE"}]}]}],
+                            "desc": [{"_content": "Old notes"}],
+                            "isOrg": True,
+                            "calItemId": "50",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+}
+
+
+async def test_edit_changes_only_what_was_given() -> None:
+    server = Zcs(GetAppointment=STORED, ModifyAppointment={"invId": "50-60"})
+    assert await server.client().edit_event("50-49", location="Room 20") == "50-60"
+    assert server.last("GetAppointment")["id"] == "50"
+    sent = server.last("ModifyAppointment")
+    assert (sent["id"], sent["comp"], sent["ms"], sent["rev"]) == ("50-49", 0, 11, 12)
+    (comp,) = sent["m"]["inv"]["comp"]
+    assert comp["loc"] == "Room 20" and comp["name"] == "Analysis"
+    assert comp["s"] == [{"d": "20261224T110000", "tz": "Europe/Paris"}]
+    assert comp["recur"] == STORED["appt"][0]["inv"][0]["comp"][0]["recur"]  # type: ignore[index]
+    assert [a["a"] for a in comp["at"]] == ["peer@school.example"]
+    assert sent["m"]["e"] == [{"t": "t", "a": "peer@school.example"}]
+    assert sent["m"]["mp"][0]["content"]["_content"] == "Old notes"
+
+
+async def test_moving_only_the_start_keeps_the_length() -> None:
+    server = Zcs(GetAppointment=STORED, ModifyAppointment={"invId": "50-60"})
+    await server.client().edit_event("50-49", start=datetime(2026, 12, 24, 14, 0, tzinfo=UTC))
+    (comp,) = server.last("ModifyAppointment")["m"]["inv"]["comp"]
+    assert comp["s"] == [{"d": "20261224T150000", "tz": "Europe/Paris"}]
+    assert comp["e"] == [{"d": "20261224T170000", "tz": "Europe/Paris"}]
+
+
+async def test_cancel_tells_the_attendees() -> None:
+    server = Zcs(GetAppointment=STORED, CancelAppointment={})
+    await server.client().cancel_event("50-49")
+    sent = server.last("CancelAppointment")
+    assert (sent["id"], sent["comp"]) == ("50-49", 0) and "inst" not in sent
+    assert sent["m"]["e"] == [{"t": "t", "a": "peer@school.example"}]
+    await server.client().cancel_event("50-49", datetime(2026, 12, 31, 10, 0, tzinfo=UTC))
+    assert server.last("CancelAppointment")["inst"] == {
+        "d": "20261231T110000",
+        "tz": "Europe/Paris",
+    }
+
+
+async def test_answer_an_invitation() -> None:
+    server = Zcs(SendInviteReply={"status": "OK"})
+    await server.client().answer_invitation("4221", "accept")
+    assert server.last("SendInviteReply") == {
+        "id": "4221",
+        "compNum": 0,
+        "verb": "ACCEPT",
+        "updateOrganizer": "1",
+    }
+    with pytest.raises(ZimbraError, match="answer"):
+        await server.client().answer_invitation("4221", "maybe")

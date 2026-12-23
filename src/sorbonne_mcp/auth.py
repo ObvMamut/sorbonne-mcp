@@ -28,8 +28,8 @@ from sorbonne_mcp.config import (
     write_private,
     write_secret,
 )
+from sorbonne_mcp.soap import ZimbraAuthError
 from sorbonne_mcp.sso import SsoRejected, renew_token
-from sorbonne_mcp.zimbra import ZimbraAuthError
 
 log = logging.getLogger(__name__)
 

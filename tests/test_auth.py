@@ -16,8 +16,8 @@ from sorbonne_mcp.config import (
     read_secret,
     write_secret,
 )
+from sorbonne_mcp.soap import ZimbraAuthError
 from sorbonne_mcp.sso import SsoError, SsoRejected
-from sorbonne_mcp.zimbra import ZimbraAuthError
 
 NOW = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
 MOODLE = MoodleSettings(url="https://moodle.example.org", sso_login="12345678")

@@ -1,13 +1,61 @@
-"""Save a downloaded file under a name somebody else chose, without overwriting anything."""
+"""Files in and out: saved under a name somebody else chose, or read from the user's disk."""
 
 from __future__ import annotations
 
 import os
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
+from mcp.server.fastmcp.exceptions import ToolError
+
+MAX_UPLOAD_BYTES = 100_000_000
 _MAX_STEM_BYTES = 180
 _MAX_SUFFIX = 20
+
+
+class Files(Protocol):
+    """How files travel between the server and the client."""
+
+    def deliver(self, name: str, content: bytes) -> str:
+        """Hand a file over; the sentence that tells the client where it is."""
+        ...
+
+    def read(self, reference: str) -> tuple[str, bytes]:
+        """The name and content of a file the client refers to."""
+        ...
+
+
+@dataclass(frozen=True)
+class LocalFiles:
+    """The server runs on the user's own machine: files are simply paths.
+
+    `private` is this server's own directory. It holds the password, so nothing in it can be
+    attached to anything.
+    """
+
+    folder: Path
+    private: Path
+
+    def deliver(self, name: str, content: bytes) -> str:
+        return f"Saved to {save_new(self.folder, name, content)} ({len(content)} bytes)."
+
+    def read(self, reference: str) -> tuple[str, bytes]:
+        path = Path(reference).expanduser()
+        if not path.is_absolute():
+            raise ToolError("give each file as an absolute path")
+        path = path.resolve()
+        if path.is_relative_to(self.private.resolve()):
+            raise ToolError("that file belongs to this server and cannot be sent")
+        try:
+            if not path.is_file():
+                raise ToolError(f"no such file: {reference}")
+            if path.stat().st_size > MAX_UPLOAD_BYTES:
+                raise ToolError("that file is larger than 100 MB")
+            return path.name, path.read_bytes()
+        except OSError:
+            raise ToolError(f"cannot read the file: {reference}") from None
 
 
 def _safe_name(name: str) -> str:

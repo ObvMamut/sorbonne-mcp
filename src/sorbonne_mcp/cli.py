@@ -9,7 +9,6 @@ import logging
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
-from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -28,16 +27,17 @@ from sorbonne_mcp.config import (
     save_config,
     write_secret,
 )
+from sorbonne_mcp.files import LocalFiles
 from sorbonne_mcp.http import LinkedFiles, access_token, http_app
 from sorbonne_mcp.logs import setup_logging
 from sorbonne_mcp.moodle import MoodleError
-from sorbonne_mcp.server import App, LocalFiles, build_server
-from sorbonne_mcp.soap import SoapClient
+from sorbonne_mcp.server import App, build_server
+from sorbonne_mcp.soap import ZimbraAuthError, ZimbraError
 from sorbonne_mcp.sso import SsoError, SsoRejected, renew_token
-from sorbonne_mcp.zimbra import ZimbraAuthError, ZimbraClient, ZimbraError
 
-# The Moodle functions the write tools need; `probe` tells which ones this site grants.
-WANTED_WRITES = (
+# The Moodle functions the tools need beyond the ordinary reads; `probe` tells which ones this
+# site grants.
+WANTED = (
     "mod_assign_save_submission",
     "mod_assign_submit_for_grading",
     "mod_forum_add_discussion",
@@ -46,8 +46,10 @@ WANTED_WRITES = (
     "mod_forum_delete_post",
     "core_message_send_messages_to_conversation",
     "core_message_send_instant_messages",
+    "core_message_message_search_users",
     "core_message_get_conversations",
     "core_message_get_conversation_messages",
+    "core_calendar_get_calendar_events",
     "core_calendar_create_calendar_events",
     "core_calendar_delete_calendar_events",
     "core_completion_update_activity_completion_status_manually",
@@ -71,11 +73,31 @@ class _Console:
         print(text)
 
 
+class _Unattended:
+    """Answers given as flags, in the order `setup` asks, and the password from stdin."""
+
+    def __init__(self, answers: Sequence[str | None]) -> None:
+        self._answers = list(answers)
+
+    def ask(self, prompt: str) -> str:
+        return self._answers.pop(0) or ""
+
+    def ask_password(self, prompt: str) -> str:
+        return sys.stdin.readline().rstrip("\r\n")
+
+    def say(self, text: str) -> None:
+        print(text)
+
+
+def _local_files(config: Config, paths: Paths) -> LocalFiles:
+    return LocalFiles(config.download_dir, private=paths.root)
+
+
 async def setup(
     paths: Paths,
     terminal: Terminal,
     *,
-    login: Callable[[str, str, str], Awaitable[str]] = renew_token,
+    login: Callable[[str, str, str], Awaitable[str]] | None = None,
 ) -> int:
     """Ask for the addresses and the password, and store them only once Moodle accepted them."""
     try:
@@ -111,7 +133,9 @@ async def setup(
     guard = LoginGuard(paths)
     try:
         async with guard.locked():
-            token = await login(config.moodle.url, config.moodle.sso_login, password)
+            token = await (login or renew_token)(
+                config.moodle.url, config.moodle.sso_login, password
+            )
     except SsoRejected:
         terminal.say(
             "The university login refused this login and password; the password was not stored. "
@@ -125,8 +149,8 @@ async def setup(
     write_secret(paths, MOODLE_TOKEN, token)
     terminal.say("Moodle: signed in.")
     try:
-        async with guard.password() as stored, httpx.AsyncClient() as http:
-            await ZimbraClient(config.zimbra, stored, http).folders()
+        async with httpx.AsyncClient() as http:
+            await App(config, paths, http, _local_files(config, paths)).zimbra.folders()
     except ZimbraAuthError:
         terminal.say(
             "Zimbra refused the login. Moodle accepted the same password, so check the e-mail "
@@ -146,7 +170,7 @@ async def probe(app: App) -> list[str]:
     try:
         granted = await app.moodle.functions()
         lines.append(f"OK Moodle ({len(granted)} functions)")
-        lines += [f"{'OK' if name in granted else 'MISSING'} {name}" for name in WANTED_WRITES]
+        lines += [f"{'OK' if name in granted else 'MISSING'} {name}" for name in WANTED]
         upload = await app.moodle.may_upload()
         lines.append(f"{'OK' if upload else 'MISSING'} Moodle file upload")
     except httpx.HTTPError as exc:
@@ -154,25 +178,15 @@ async def probe(app: App) -> list[str]:
     except (AuthError, ConfigError, MoodleError, SsoError) as exc:
         lines.append(f"FAIL Moodle: {exc}")
     try:
-        async with app.zimbra() as zimbra:
-            lines.append(f"OK Zimbra IMAP ({len(await zimbra.folders())} folders)")
+        lines.append(f"OK Zimbra ({len(await app.zimbra.folders())} folders)")
     except (AuthError, ConfigError, ZimbraError) as exc:
-        lines.append(f"FAIL Zimbra IMAP: {exc}")
-    try:
-        # After a rejected password the guard refuses this one before anything is sent.
-        async with app.guard.password() as password:
-            soap = SoapClient(app.config.zimbra.host, app.http)
-            await soap.login(app.config.zimbra.user, password)
-            await soap.call("GetFolder", {"depth": 0})
-            lines.append("OK Zimbra SOAP")
-    except (AuthError, ConfigError, ZimbraError) as exc:
-        lines.append(f"FAIL Zimbra SOAP: {exc}")
+        lines.append(f"FAIL Zimbra: {exc}")
     return lines
 
 
 async def _serve_stdio(config: Config, paths: Paths) -> None:
     async with httpx.AsyncClient() as http:
-        app = App(config, paths, http, LocalFiles(config.download_dir))
+        app = App(config, paths, http, _local_files(config, paths))
         await build_server(app).run_stdio_async()
 
 
@@ -191,7 +205,7 @@ async def _serve_http(config: Config, paths: Paths, host: str, port: int, url: s
 
 async def _probe(config: Config, paths: Paths) -> int:
     async with httpx.AsyncClient() as http:
-        lines = await probe(App(config, paths, http, LocalFiles(Path("."))))
+        lines = await probe(App(config, paths, http, _local_files(config, paths)))
     print("\n".join(lines))
     return 1 if any(line.startswith("FAIL") for line in lines) else 0
 
@@ -204,7 +218,10 @@ def _fail(text: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sorbonne-mcp", description=__doc__)
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("setup", help="store the addresses and the password, and check them")
+    store = commands.add_parser("setup", help="store the addresses and password, and check them")
+    store.add_argument("--password-stdin", action="store_true", help="ask nothing: use the flags")
+    for flag in ("--moodle-url", "--login", "--zimbra-host", "--zimbra-user"):
+        store.add_argument(flag)
     commands.add_parser("probe", help="report what this account allows (reads only)")
     commands.add_parser("token", help="print the access token that HTTP clients must send")
     serve = commands.add_parser("serve", help="run the server (over stdio unless --http)")
@@ -216,6 +233,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     setup_logging([], level=logging.WARNING)
     paths = default_paths()
     if args.command == "setup":
+        if args.password_stdin:
+            answers = (args.moodle_url, args.login, args.zimbra_host, args.zimbra_user)
+            return asyncio.run(setup(paths, _Unattended(answers)))
         if not sys.stdin.isatty():
             return _fail("setup asks for a password: run it in a terminal of your own")
         try:

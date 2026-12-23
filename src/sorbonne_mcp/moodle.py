@@ -1,10 +1,9 @@
-"""Read-only Moodle web-service client.
+"""Moodle web-service client, for reading and writing.
 
-Only the functions in `ALLOWED_FUNCTIONS` can be called. A refused token is renewed once, through
-the `renew` callback, and the call sent again: Moodle refuses a token before it does anything.
-The token travels in the POST form
-body, never in the URL. An error's text is a fixed `moodle: <code>` and never carries the token,
-a server message or a response body.
+The token travels in the POST form body, never in the URL, and only to the configured site. A
+refused token is renewed once, through the `renew` callback, and the call sent again: Moodle
+refuses a token before it does anything. Nothing else is ever sent twice. An error's text is a
+fixed `moodle: <code>` and never carries the token, a server message or a response body.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
@@ -20,33 +19,18 @@ from urllib.parse import unquote
 
 import httpx
 
-from sorbonne_mcp._text import html_to_text
-
-ALLOWED_FUNCTIONS = frozenset(
-    {
-        "core_webservice_get_site_info",
-        "core_enrol_get_users_courses",
-        "mod_assign_get_assignments",
-        "mod_assign_get_submission_status",
-        "mod_quiz_get_quizzes_by_courses",
-        "mod_quiz_get_user_attempts",
-        "mod_forum_get_forums_by_courses",
-        "mod_forum_get_forum_discussions",
-        "mod_forum_get_discussion_posts",
-        "core_course_get_contents",
-        "gradereport_user_get_grade_items",
-        "core_message_get_conversations",
-        "core_message_get_conversation_messages",
-    }
-)
+from sorbonne_mcp._text import html_to_text, text_to_html
 
 TIMEOUT_S = 30.0
+UPLOAD_TIMEOUT_S = 100.0
 MAX_DOWNLOAD_BYTES = 100_000_000
 # PHP rewrites odd variable names (leading spaces dropped, dots and spaces turned into `_`), so a
 # parameter key must be a plain lowercase name with optional `[index]` suffixes, nothing else.
 _PARAM_KEY = re.compile(r"[a-z][a-z0-9_]*(\[[A-Za-z0-9_]+\])*", re.ASCII)
 _RESERVED_NAMES = frozenset({"wstoken", "wsfunction", "moodlewsrestformat"})
 DISCUSSIONS_PER_PAGE = 20
+_FUNCTION = re.compile(r"[a-z][a-z0-9_]{0,99}", re.ASCII)
+_HTML, _PLAIN = 1, 2  # Moodle text formats
 _ENDPOINT = "/webservice/rest/server.php"
 _AUTH_CODES = frozenset({"invalidtoken", "invalidtimedtoken"})
 # Moodle error codes are short lowercase identifiers; anything else is not echoed.
@@ -63,6 +47,14 @@ class MoodleError(Exception):
 
     def __init__(self, code: str) -> None:
         super().__init__(f"moodle: {code}")
+
+
+class MoodleRefused(MoodleError):
+    """Moodle answered, but did not do it. `detail` is its explanation: untrusted text."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(code)
+        self.detail = detail
 
 
 class MoodleAuthError(MoodleError):
@@ -171,6 +163,17 @@ class Conversation:
     name: str
     unread: int
     last: str
+
+
+@dataclass(frozen=True)
+class CalendarEvent:
+    id: int
+    name: str
+    kind: str
+    course_id: int
+    start: datetime
+    minutes: int
+    text: str
 
 
 @dataclass(frozen=True)
@@ -308,6 +311,25 @@ def _encode(params: dict[str, Any]) -> dict[str, str]:
     return form
 
 
+def _check_warnings(answer: object) -> None:
+    """Moodle reports some refusals as a list of warnings in a normal answer."""
+    warnings = answer.get("warnings") if isinstance(answer, dict) else answer
+    for warning in _each(warnings or [], lambda w: w):
+        code = warning.get("warningcode")
+        known = isinstance(code, str) and _ERROR_CODE.fullmatch(code)
+        raise MoodleRefused(str(code) if known else "refused", _opt_text(warning, "message"))
+
+
+def _check_done(answer: object) -> None:
+    _check_warnings(answer)
+    if not _dict(answer).get("status"):
+        raise MoodleError("not_done")
+
+
+def _attached(item: int | None) -> dict[str, Any]:
+    return {} if item is None else {"options": [{"name": "attachmentsid", "value": item}]}
+
+
 def _error(body: object) -> MoodleError | None:
     """The error a response body reports, or None."""
     if not isinstance(body, dict) or not ("exception" in body or "errorcode" in body):
@@ -319,7 +341,7 @@ def _error(body: object) -> MoodleError | None:
 
 
 class MoodleClient:
-    """Typed, read-only reads over one Moodle site. The caller owns the `httpx.AsyncClient`."""
+    """One Moodle site. The caller owns the `httpx.AsyncClient`."""
 
     def __init__(
         self,
@@ -336,15 +358,15 @@ class MoodleClient:
     def __repr__(self) -> str:
         return f"MoodleClient(url={self._url!r})"
 
-    async def call(self, fn: str, **params: Any) -> Any:
-        if fn not in ALLOWED_FUNCTIONS:
-            raise ValueError("moodle function not allowed")
+    async def call(self, fn: str, /, **params: Any) -> Any:
+        if not _FUNCTION.fullmatch(fn):
+            raise MoodleError("bad_function")
         encoded = _encode(params)
         for key in encoded:
             if not _PARAM_KEY.fullmatch(key):
-                raise ValueError("moodle bad parameter")
+                raise MoodleError("bad_parameter")
             if key.partition("[")[0] in _RESERVED_NAMES:
-                raise ValueError("moodle reserved parameter")
+                raise MoodleError("reserved_parameter")
 
         async def send(token: str) -> Any:
             # The reserved keys come last, so nothing above can override them.
@@ -482,12 +504,6 @@ class MoodleClient:
         # A group assignment has its submission under `teamsubmission`.
         handed_in = _dict(last.get("submission") or last.get("teamsubmission") or {})
         feedback = _dict(data.get("feedback") or {})
-        files = [
-            _file(raw)
-            for plugin in _each(handed_in.get("plugins") or [], lambda p: p)
-            for area in _each(plugin.get("fileareas") or [], lambda a: a)
-            for raw in _each(area.get("files") or [], lambda f: f)
-        ]
         return Submission(
             status=_opt(handed_in, "status", str, "none"),
             grading=_opt(last, "gradingstatus", str, ""),
@@ -495,7 +511,7 @@ class MoodleClient:
             can_submit=_opt(last, "cansubmit", bool, False),
             modified=_epoch(handed_in, "timemodified"),
             extension=_epoch(last, "extensionduedate"),
-            files=tuple(files),
+            files=tuple(_submission_files(handed_in)),
             text=_plugin_text(handed_in),
             grade=_display(feedback, "gradefordisplay"),
             feedback=_plugin_text(feedback),
@@ -617,6 +633,227 @@ class MoodleClient:
             return []
         items = _each(_dict(users[0]).get("gradeitems"), _grade_item)
         return [item for item in items if item is not None]
+
+    # --- writing ---------------------------------------------------------------------------
+
+    async def upload(self, files: Sequence[tuple[str, bytes]]) -> int:
+        """Put files into one new draft area and return its id, which other calls attach."""
+        item = 0  # 0 asks Moodle for a new area; the first answer names it
+        for name, content in files:
+
+            async def send(
+                token: str, name: str = name, content: bytes = content, item: int = item
+            ) -> int:
+                response = await self._http.post(
+                    self._url + "/webservice/upload.php",
+                    data={"token": token, "itemid": str(item), "filepath": "/"},
+                    files={"file": (name, content, "application/octet-stream")},
+                    timeout=UPLOAD_TIMEOUT_S,
+                )
+                if response.status_code != 200:
+                    raise MoodleError(f"http_{response.status_code}")
+                try:
+                    body = response.json()
+                except ValueError:
+                    raise MoodleError("non_json") from None
+                if (error := _error(body)) is not None:
+                    raise error
+                entries = _each(body, lambda e: e)
+                if not entries:
+                    raise MoodleError("upload_failed")
+                if "error" in entries[0]:
+                    raise MoodleRefused("upload_failed", _opt_text(entries[0], "error"))
+                return _field(entries[0], "itemid", int)
+
+            item = await self._with_token(send)
+        return item
+
+    async def save_submission(
+        self,
+        assign_id: int,
+        *,
+        files: Sequence[tuple[str, bytes]] | None = None,
+        text: str | None = None,
+        keep_files: bool = False,
+    ) -> None:
+        """Save the user's work. New files replace the old ones unless `keep_files`. What is not
+        given stays: it is sent again, because Moodle takes a missing part for an empty one."""
+        data = _dict(await self.call("mod_assign_get_submission_status", assignid=assign_id))
+        handed_in = _dict(_dict(data.get("lastattempt") or {}).get("submission") or {})
+        new = list(files or [])
+        if files is None or keep_files:
+            names = {name for name, _ in new}
+            old = [f for f in _submission_files(handed_in) if f.name not in names]
+            new = [(f.name, (await self.download(f.url))[1]) for f in old] + new
+        plugins: dict[str, Any] = {}
+        if new:
+            plugins["files_filemanager"] = await self.upload(new)
+        html = text_to_html(text) if text is not None else _online_text(handed_in)
+        if html:
+            plugins["onlinetext_editor"] = {"text": html, "format": _HTML, "itemid": 0}
+        if not plugins:
+            raise MoodleError("nothing_to_save")
+        _check_warnings(
+            await self.call(
+                "mod_assign_save_submission", assignmentid=assign_id, plugindata=plugins
+            )
+        )
+
+    async def submit_for_grading(self, assign_id: int, accept_statement: bool) -> None:
+        _check_warnings(
+            await self.call(
+                "mod_assign_submit_for_grading",
+                assignmentid=assign_id,
+                acceptsubmissionstatement=accept_statement,
+            )
+        )
+
+    async def start_discussion(
+        self, forum_id: int, subject: str, text: str, files: Sequence[tuple[str, bytes]] = ()
+    ) -> int:
+        item = await self.upload(files) if files else None
+        answer = await self.call(
+            "mod_forum_add_discussion",
+            forumid=forum_id,
+            subject=subject,
+            message=text_to_html(text),
+            **_attached(item),
+        )
+        _check_warnings(answer)
+        return _field(_dict(answer), "discussionid", int)
+
+    async def reply_to_post(
+        self, post_id: int, text: str, files: Sequence[tuple[str, bytes]] = ()
+    ) -> int:
+        parent = _dict(await self.call("mod_forum_get_discussion_post", postid=post_id))
+        subject = _field(_dict(parent.get("post")), "replysubject", str)
+        item = await self.upload(files) if files else None
+        answer = await self.call(
+            "mod_forum_add_discussion_post",
+            postid=post_id,
+            subject=subject,
+            message=text_to_html(text),
+            messageformat=_HTML,
+            **_attached(item),
+        )
+        _check_warnings(answer)
+        return _field(_dict(answer), "postid", int)
+
+    async def edit_post(self, post_id: int, text: str, subject: str | None) -> None:
+        changed = {} if subject is None else {"subject": subject}
+        _check_done(
+            await self.call(
+                "mod_forum_update_discussion_post",
+                postid=post_id,
+                message=text_to_html(text),
+                messageformat=_HTML,
+                **changed,
+            )
+        )
+
+    async def delete_post(self, post_id: int) -> None:
+        """Delete a post; the first post of a discussion takes the whole discussion with it."""
+        _check_done(await self.call("mod_forum_delete_post", postid=post_id))
+
+    async def find_users(self, userid: int, name: str) -> dict[int, str]:
+        data = _dict(
+            await self.call("core_message_message_search_users", userid=userid, search=name)
+        )
+        found = [*_list(data.get("contacts") or []), *_list(data.get("noncontacts") or [])]
+        return {_field(_dict(u), "id", int): _opt(_dict(u), "fullname", str, "") for u in found}
+
+    async def send_to_conversation(self, conversation_id: int, text: str) -> None:
+        await self.call(
+            "core_message_send_messages_to_conversation",
+            conversationid=conversation_id,
+            messages=[{"text": text, "textformat": _PLAIN}],
+        )
+
+    async def send_to_user(self, userid: int, text: str) -> None:
+        answer = await self.call(
+            "core_message_send_instant_messages",
+            messages=[{"touserid": userid, "text": text, "textformat": _PLAIN}],
+        )
+        for result in _each(answer, lambda r: r):
+            if _field(result, "msgid", int) < 0:
+                raise MoodleRefused("message_not_sent", _opt_text(result, "errormessage"))
+
+    async def events(self, course_ids: list[int], start: int, end: int) -> list[CalendarEvent]:
+        """Calendar entries of the user, the site and these courses, between two epoch times."""
+        data = _dict(
+            await self.call(
+                "core_calendar_get_calendar_events",
+                events={"courseids": course_ids},
+                options={
+                    "userevents": True,
+                    "siteevents": True,
+                    "timestart": start,
+                    "timeend": end,
+                },
+            )
+        )
+        return _each(
+            data.get("events"),
+            lambda e: CalendarEvent(
+                id=_field(e, "id", int),
+                name=_field(e, "name", str),
+                kind=_opt(e, "eventtype", str, ""),
+                course_id=_opt(e, "courseid", int, 0),
+                start=_required_epoch(e, "timestart"),
+                minutes=_opt(e, "timeduration", int, 0) // 60,
+                text=_opt_text(e, "description"),
+            ),
+        )
+
+    async def create_event(self, name: str, start: int, seconds: int, text: str) -> int:
+        """Add an entry to the user's own calendar; its id."""
+        event = {
+            "name": name,
+            "description": text_to_html(text),
+            "format": _HTML,
+            "eventtype": "user",
+            "timestart": start,
+            "timeduration": seconds,
+        }
+        answer = _dict(await self.call("core_calendar_create_calendar_events", events=[event]))
+        _check_warnings(answer)
+        created = _list(answer.get("events"))
+        if not created:
+            raise MoodleError("not_done")
+        return _field(_dict(created[0]), "id", int)
+
+    async def delete_event(self, event_id: int) -> None:
+        await self.call(
+            "core_calendar_delete_calendar_events", events=[{"eventid": event_id, "repeat": False}]
+        )
+
+    async def set_completed(self, cmid: int, completed: bool) -> None:
+        _check_done(
+            await self.call(
+                "core_completion_update_activity_completion_status_manually",
+                cmid=cmid,
+                completed=completed,
+            )
+        )
+
+
+def _submission_files(handed_in: dict[str, Any]) -> list[File]:
+    return [
+        _file(raw)
+        for plugin in _each(handed_in.get("plugins") or [], lambda p: p)
+        for area in _each(plugin.get("fileareas") or [], lambda a: a)
+        for raw in _each(area.get("files") or [], lambda f: f)
+        if plugin.get("type") == "file"
+    ]
+
+
+def _online_text(handed_in: dict[str, Any]) -> str:
+    """The submitted text as Moodle stores it (HTML)."""
+    for plugin in _each(handed_in.get("plugins") or [], lambda p: p):
+        if plugin.get("type") == "onlinetext":
+            for field in _each(plugin.get("editorfields") or [], lambda f: f):
+                return _opt(field, "text", str, "")
+    return ""
 
 
 def _file(raw: dict[str, Any]) -> File:

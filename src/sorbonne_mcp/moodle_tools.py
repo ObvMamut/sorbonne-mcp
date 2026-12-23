@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
-from datetime import timedelta
+import json
+from collections.abc import Coroutine
+from datetime import datetime, time, timedelta
 from typing import Any
 
 from mcp.server.fastmcp.exceptions import ToolError
 
 from sorbonne_mcp._text import one_line, wrap_untrusted
-from sorbonne_mcp.moodle import Course, File, assign_url, discussion_url, quiz_url
-from sorbonne_mcp.server import App, check_range
+from sorbonne_mcp.moodle import (
+    Course,
+    File,
+    GradeItem,
+    MoodleAuthError,
+    MoodleError,
+    assign_url,
+    discussion_url,
+    quiz_url,
+)
+from sorbonne_mcp.server import App, Tool, check_range, parse_day, parse_moment
 
 _CONCURRENT_CALLS = 4
 _SOURCE = "Moodle"
+_MAX_JSON = 60_000
 
 
 async def _all[T](jobs: list[Coroutine[Any, Any, T]]) -> list[T]:
@@ -25,8 +36,11 @@ async def _all[T](jobs: list[Coroutine[Any, Any, T]]) -> list[T]:
         async with slots:
             return await job
 
-    async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(run(job)) for job in jobs]
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(job)) for job in jobs]
+    except ExceptionGroup as failures:
+        raise failures.exceptions[0] from None  # the others were cancelled because of it
     return [task.result() for task in tasks]
 
 
@@ -45,7 +59,7 @@ class MoodleTools:
         self._url = app.config.moodle.url
         self._user: int | None = None
 
-    def read_tools(self) -> list[Callable[..., Awaitable[str]]]:
+    def reading(self) -> list[Tool]:
         return [
             self.moodle_courses,
             self.moodle_course,
@@ -57,7 +71,28 @@ class MoodleTools:
             self.moodle_discussion,
             self.moodle_conversations,
             self.moodle_messages,
+            self.moodle_find_user,
+            self.moodle_calendar,
             self.moodle_download,
+        ]
+
+    def adding(self) -> list[Tool]:
+        return [
+            self.moodle_start_discussion,
+            self.moodle_reply,
+            self.moodle_send_message,
+            self.moodle_create_event,
+            self.moodle_set_completed,
+        ]
+
+    def destroying(self) -> list[Tool]:
+        return [
+            self.moodle_save_submission,
+            self.moodle_submit_for_grading,
+            self.moodle_edit_post,
+            self.moodle_delete_post,
+            self.moodle_delete_event,
+            self.moodle_call,
         ]
 
     async def _user_id(self) -> int:
@@ -168,9 +203,22 @@ class MoodleTools:
     async def moodle_grades(self, course_id: int | None = None) -> str:
         """List the user's grades in one course, or in all of them. Ungraded items are left out."""
         courses, user = await self._courses(course_id), await self._user_id()
-        reports = await _all([self._moodle.grade_items(c, user) for c in courses])
+
+        async def report(course_id: int) -> list[GradeItem] | MoodleError:
+            try:
+                return await self._moodle.grade_items(course_id, user)
+            except MoodleAuthError:
+                raise
+            except MoodleError as exc:  # a course may keep its grade report to itself
+                return exc
+
+        reports = await _all([report(c) for c in courses])
         lines = []
         for course, items in zip(courses.values(), reports, strict=True):
+            if isinstance(items, MoodleError):
+                reason = str(items).removeprefix("moodle: ")
+                lines.append(f"{one_line(course.shortname)}: not available ({reason})")
+                continue
             for item in items:
                 if not item.grade:
                     continue
@@ -242,3 +290,140 @@ class MoodleTools:
         """Download a Moodle file, by the url another tool gave for it (up to 100 MB)."""
         name, content = await self._moodle.download(url)
         return self._app.files.deliver(name, content)
+
+    async def moodle_find_user(self, name: str) -> str:
+        """Find people on Moodle by name, to get the user_id moodle_send_message takes."""
+        found = await self._moodle.find_users(await self._user_id(), name)
+        return _fenced([f"user_id={i} | {one_line(n)}" for i, n in found.items()], "Nobody found.")
+
+    async def moodle_calendar(self, start: str | None = None, days: int = 30) -> str:
+        """List Moodle calendar entries (the user's own, the site's and the courses') over `days`
+        days (1 to 366) from `start` (YYYY-MM-DD, default today)."""
+        check_range(days, "days", 1, 366)
+        tz = self._app.tz
+        first = parse_day(start, "start") if start else self._app.clock().astimezone(tz).date()
+        begin = datetime.combine(first, time(), tz)
+        courses = await self._courses()
+        events = await self._moodle.events(
+            list(courses), int(begin.timestamp()), int((begin + timedelta(days=days)).timestamp())
+        )
+        lines = []
+        for event in sorted(events, key=lambda e: e.start):
+            course = courses.get(event.course_id)
+            parts = [
+                f"event_id={event.id}",
+                self._app.when(event.start),
+                *([f"{event.minutes} min"] if event.minutes else []),
+                one_line(course.shortname) if course else event.kind,
+                one_line(event.name),
+                *([one_line(event.text)[:200]] if event.text else []),
+            ]
+            lines.append(" | ".join(parts))
+        return _fenced(lines, "No calendar entries in that period.")
+
+    async def moodle_save_submission(
+        self,
+        assignment_id: int,
+        files: list[str] | None = None,
+        text: str | None = None,
+        keep_existing_files: bool = False,
+    ) -> str:
+        """Hand in work for an assignment: files, online text (plain text), or both. New files
+        REPLACE those already there unless keep_existing_files is true; a part that is not given
+        stays as it is. On many assignments saving is already the final hand-in; on others it
+        makes a draft that moodle_submit_for_grading then submits. The answer shows the state
+        Moodle reports afterwards."""
+        if files is None and text is None:
+            raise ToolError("give files, text or both")
+        contents = None if files is None else self._app.read_files(files)
+        await self._moodle.save_submission(
+            assignment_id, files=contents, text=text, keep_files=keep_existing_files
+        )
+        return "Saved.\n" + await self.moodle_assignment(assignment_id)
+
+    async def moodle_submit_for_grading(
+        self, assignment_id: int, accept_statement: bool = False
+    ) -> str:
+        """Submit a saved draft for grading. This is usually FINAL: the work can no longer be
+        changed. Some assignments require accept_statement, by which the user declares that the
+        work is their own; only set it when the user said so."""
+        await self._moodle.submit_for_grading(assignment_id, accept_statement)
+        return "Submitted for grading.\n" + await self.moodle_assignment(assignment_id)
+
+    async def moodle_start_discussion(
+        self, forum_id: int, subject: str, message: str, attachments: list[str] | None = None
+    ) -> str:
+        """Start a discussion in a forum, in the user's name and visible to the course. The
+        message is plain text."""
+        files = self._app.read_files(attachments or [])
+        created = await self._moodle.start_discussion(forum_id, subject, message, files)
+        return f"Posted: discussion_id={created} {discussion_url(self._url, created)}"
+
+    async def moodle_reply(
+        self, post_id: int, message: str, attachments: list[str] | None = None
+    ) -> str:
+        """Reply to a forum post, in the user's name and visible to the course. The message is
+        plain text."""
+        files = self._app.read_files(attachments or [])
+        return f"Posted: post_id={await self._moodle.reply_to_post(post_id, message, files)}"
+
+    async def moodle_edit_post(self, post_id: int, message: str, subject: str | None = None) -> str:
+        """Replace the text of one of the user's forum posts (plain text), and its subject when
+        one is given. Moodle allows this for a short time after posting."""
+        await self._moodle.edit_post(post_id, message, subject)
+        return "The post was changed."
+
+    async def moodle_delete_post(self, post_id: int) -> str:
+        """Delete one of the user's forum posts. Deleting the first post of a discussion deletes
+        the whole discussion."""
+        await self._moodle.delete_post(post_id)
+        return "The post was deleted."
+
+    async def moodle_send_message(
+        self, text: str, conversation_id: int | None = None, user_id: int | None = None
+    ) -> str:
+        """Send a private Moodle message, to a conversation (moodle_conversations) or to a person
+        (moodle_find_user)."""
+        if conversation_id is not None and user_id is None:
+            await self._moodle.send_to_conversation(conversation_id, text)
+        elif user_id is not None and conversation_id is None:
+            await self._moodle.send_to_user(user_id, text)
+        else:
+            raise ToolError("give either conversation_id or user_id")
+        return "Message sent."
+
+    async def moodle_create_event(
+        self, title: str, start: str, minutes: int = 0, description: str = ""
+    ) -> str:
+        """Add an entry to the user's own Moodle calendar. `start` looks like 2026-12-31T14:00,
+        in local time."""
+        check_range(minutes, "minutes", 0, 60 * 24 * 31)
+        moment = parse_moment(start, "start", self._app.tz)
+        if not isinstance(moment, datetime):
+            moment = datetime.combine(moment, time(), self._app.tz)
+        created = await self._moodle.create_event(
+            title, int(moment.timestamp()), minutes * 60, description
+        )
+        return f"Created: event_id={created}, {self._app.when(moment)}"
+
+    async def moodle_delete_event(self, event_id: int) -> str:
+        """Delete an entry of the user's own Moodle calendar."""
+        await self._moodle.delete_event(event_id)
+        return "The calendar entry was deleted."
+
+    async def moodle_set_completed(self, cmid: int, completed: bool = True) -> str:
+        """Mark an activity as done or not done, where the course lets students do that. The cmid
+        comes from moodle_course."""
+        await self._moodle.set_completed(cmid, completed)
+        return f"Marked as {'done' if completed else 'not done'}."
+
+    async def moodle_call(self, function: str, parameters: dict[str, Any] | None = None) -> str:
+        """Call any other Moodle web-service function the user's account may use, by its official
+        name, for what no other tool covers. It can change or delete things, depending on the
+        function. Parameters nest as in Moodle's documentation. The answer is JSON, cut at
+        60000 characters."""
+        answer = json.dumps(
+            await self._moodle.call(function, **(parameters or {})), ensure_ascii=False
+        )
+        cut = f"\n[{len(answer) - _MAX_JSON} more characters]" if len(answer) > _MAX_JSON else ""
+        return wrap_untrusted(_SOURCE, answer[:_MAX_JSON] + cut)

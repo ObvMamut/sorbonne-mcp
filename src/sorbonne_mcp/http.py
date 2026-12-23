@@ -14,7 +14,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
@@ -22,7 +24,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sorbonne_mcp._text import one_line
 from sorbonne_mcp.config import ConfigError, Paths, read_secret, write_secret
-from sorbonne_mcp.files import save_new
+from sorbonne_mcp.files import MAX_UPLOAD_BYTES, save_new
 from sorbonne_mcp.server import App, build_server
 
 ACCESS_TOKEN = "access_token"
@@ -40,12 +42,17 @@ def access_token(paths: Paths) -> str:
 
 @dataclass
 class LinkedFiles:
-    """Downloads handed over as links: unguessable, good for one use and for ten minutes."""
+    """Files handed over as links: unguessable, good for one use and for ten minutes.
+
+    An uploaded file stays readable until it expires, so that a failed send can be tried again.
+    """
 
     folder: Path
     url: str
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     _links: dict[str, tuple[Path, str, datetime]] = field(default_factory=dict, init=False)
+    _awaited: dict[str, tuple[str, datetime]] = field(default_factory=dict, init=False)
+    _uploads: dict[str, tuple[Path, str, datetime]] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -75,10 +82,45 @@ class LinkedFiles:
         finally:
             path.unlink(missing_ok=True)
 
+    def upload_link(self, name: str) -> str:
+        self._drop_expired()
+        link = secrets.token_urlsafe(24)
+        self._awaited[link] = (name, self.clock() + LINK_LIFETIME)
+        return (
+            f"Within 10 minutes, send the file with: curl -T <path> "
+            f"{self.url.rstrip('/')}/files/{link} "
+            f"and then give {link} in the tool's list of files or attachments."
+        )
+
+    def awaits(self, link: str) -> bool:
+        self._drop_expired()
+        return link in self._awaited
+
+    def receive(self, link: str, content: bytes) -> bool:
+        self._drop_expired()
+        awaited = self._awaited.pop(link, None)
+        if awaited is None:
+            return False
+        path = save_new(self.folder, awaited[0], content)
+        self._uploads[link] = (path, awaited[0], self.clock() + LINK_LIFETIME)
+        return True
+
+    def read(self, reference: str) -> tuple[str, bytes]:
+        self._drop_expired()
+        if reference in self._awaited:
+            raise ToolError("that file has not been uploaded yet")
+        if reference not in self._uploads:
+            raise ToolError("no such file, or it expired; file_upload_link makes a new link")
+        path, name, _ = self._uploads[reference]
+        return name, path.read_bytes()
+
     def _drop_expired(self) -> None:
         now = self.clock()
-        for link in [link for link, (_, _, until) in self._links.items() if until <= now]:
-            self._links.pop(link)[0].unlink(missing_ok=True)
+        for links in (self._links, self._uploads):
+            for link in [link for link, (_, _, until) in links.items() if until <= now]:
+                links.pop(link)[0].unlink(missing_ok=True)
+        for link in [link for link, (_, until) in self._awaited.items() if until <= now]:
+            del self._awaited[link]
 
 
 class _AccessGate:
@@ -115,6 +157,27 @@ def http_app(app: App, files: LinkedFiles, url: str) -> Starlette:
     async def health(request: Request) -> Response:
         return PlainTextResponse("ok")
 
+    async def file_upload_link(name: str) -> str:
+        """Get a one-time link to send a file from the user's machine to this server, before
+        attaching or submitting it. `name` is the file name that the recipient will see."""
+        return files.upload_link(name)
+
+    server.tool(annotations=ToolAnnotations(destructiveHint=False))(file_upload_link)
+
+    async def upload(request: Request) -> Response:
+        link = request.path_params["link"]
+        gone = PlainTextResponse("this link has expired or was already used", status_code=404)
+        if not files.awaits(link):  # before reading anything a stranger may send
+            return gone
+        content = bytearray()
+        async for chunk in request.stream():
+            content += chunk
+            if len(content) > MAX_UPLOAD_BYTES:
+                return PlainTextResponse("the file is too large", status_code=413)
+        if not files.receive(link, bytes(content)):
+            return gone
+        return PlainTextResponse("received\n", status_code=201)
+
     async def file(request: Request) -> Response:
         found = files.take(request.path_params["link"])
         if found is None:
@@ -132,5 +195,6 @@ def http_app(app: App, files: LinkedFiles, url: str) -> Starlette:
     starlette = server.streamable_http_app()
     starlette.add_route("/health", health, methods=["GET"])
     starlette.add_route("/files/{link}", file, methods=["GET"])
+    starlette.add_route("/files/{link}", upload, methods=["PUT"])
     starlette.add_middleware(_AccessGate, token=access_token(app.paths))
     return starlette

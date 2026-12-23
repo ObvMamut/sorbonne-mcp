@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from sorbonne_mcp.config import Config, MoodleSettings, Paths, ZimbraSettings
 from sorbonne_mcp.http import LinkedFiles, access_token, http_app
@@ -32,7 +33,8 @@ ACCEPT = {"accept": "application/json, text/event-stream"}
 
 
 class Clock:
-    now = datetime(2026, 12, 23, tzinfo=UTC)
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 23, tzinfo=UTC)
 
     def __call__(self) -> datetime:
         return self.now
@@ -106,6 +108,38 @@ async def test_an_unused_link_expires_and_its_file_goes(paths: Paths, files: Lin
     files.clock.now += timedelta(minutes=11)
     async with _client(paths, files) as client:
         assert (await client.get(link)).status_code == 404
+    assert os.listdir(files.folder) == []
+
+
+async def test_an_upload_link_takes_one_file(paths: Paths, files: LinkedFiles) -> None:
+    text = files.upload_link("dm é.pdf")
+    link = next(word for word in text.split() if word.startswith(URL)).strip("'")
+    reference = link.rpartition("/")[2]
+    with pytest.raises(ToolError, match="not been uploaded"):
+        files.read(reference)
+    async with _client(paths, files) as client:
+        assert (await client.get(link)).status_code == 404  # not a download
+        assert (await client.put(link, content=b"%PDF")).status_code == 201
+        assert (await client.put(link, content=b"other")).status_code == 404
+        assert (await client.put(f"{URL}/files/guess", content=b"x")).status_code == 404
+        assert (await client.get(link)).status_code == 404
+    assert files.read(reference) == ("dm é.pdf", b"%PDF")
+    assert files.read(reference) == ("dm é.pdf", b"%PDF")  # a failed send can be tried again
+    assert isinstance(files.clock, Clock)
+    files.clock.now += timedelta(minutes=11)
+    with pytest.raises(ToolError, match="expired"):
+        files.read(reference)
+    assert os.listdir(files.folder) == []
+
+
+async def test_an_oversized_upload_is_refused(
+    paths: Paths, files: LinkedFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sorbonne_mcp.http.MAX_UPLOAD_BYTES", 3)
+    text = files.upload_link("a.pdf")
+    link = next(word for word in text.split() if word.startswith(URL)).strip("'")
+    async with _client(paths, files) as client:
+        assert (await client.put(link, content=b"%PDF")).status_code == 413
     assert os.listdir(files.folder) == []
 
 

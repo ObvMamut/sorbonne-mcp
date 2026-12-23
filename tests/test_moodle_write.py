@@ -105,6 +105,25 @@ async def test_old_files_can_be_kept() -> None:
     assert [b"OLD" in u for u in server.uploads] == [True, False]
 
 
+async def test_group_work_is_kept_too() -> None:
+    team = _status(["ours.pdf"], "<p>Our text</p>")["lastattempt"]
+    assert isinstance(team, dict)
+    own = {"status": "new", "plugins": [{"type": "file", "fileareas": [{"area": "x"}]}]}
+    status = {"lastattempt": {"submission": own, "teamsubmission": team["submission"]}}
+    server = Server(**{SAVE: [], STATUS: status})
+    client = server.client()
+    await client.save_submission(11, files=[("new.pdf", b"NEW")], keep_files=True)
+    assert [b"OLD" in u for u in server.uploads] == [True, False]
+    assert server.sent(SAVE)["plugindata[onlinetext_editor][text]"] == "<p>Our text</p>"
+    shown = await client.submission(11)
+    assert (shown.status, [f.name for f in shown.files]) == ("draft", ["ours.pdf"])
+
+
+async def test_work_handed_in_by_the_group_counts_as_submitted() -> None:
+    attempt = {"submission": {"status": "new"}, "teamsubmission": {"status": "submitted"}}
+    assert await Server(**{STATUS: {"lastattempt": attempt}}).client().submitted(11) is True
+
+
 async def test_saving_text_alone_keeps_the_files() -> None:
     server = Server(**{SAVE: [], STATUS: _status(["old.pdf"])})
     await server.client().save_submission(11, text="1 < 2\n\nDone")

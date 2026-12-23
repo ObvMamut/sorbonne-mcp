@@ -490,19 +490,12 @@ class MoodleClient:
 
     async def submitted(self, assign_id: int) -> bool:
         data = _dict(await self.call("mod_assign_get_submission_status", assignid=assign_id))
-        last = data.get("lastattempt")
-        if last is None:
-            return False
-        submission = _dict(last).get("submission")
-        if submission is None:
-            return False
-        return _dict(submission).get("status") == "submitted"
+        return _handed_in(_opt(data, "lastattempt", dict, {})).get("status") == "submitted"
 
     async def submission(self, assign_id: int) -> Submission:
         data = _dict(await self.call("mod_assign_get_submission_status", assignid=assign_id))
         last = _dict(data.get("lastattempt") or {})
-        # A group assignment has its submission under `teamsubmission`.
-        handed_in = _dict(last.get("submission") or last.get("teamsubmission") or {})
+        handed_in = _handed_in(last)
         feedback = _dict(data.get("feedback") or {})
         return Submission(
             status=_opt(handed_in, "status", str, "none"),
@@ -679,7 +672,7 @@ class MoodleClient:
         """Save the user's work. New files replace the old ones unless `keep_files`. What is not
         given stays: it is sent again, because Moodle takes a missing part for an empty one."""
         data = _dict(await self.call("mod_assign_get_submission_status", assignid=assign_id))
-        handed_in = _dict(_dict(data.get("lastattempt") or {}).get("submission") or {})
+        handed_in = _handed_in(_opt(data, "lastattempt", dict, {}))
         new = list(files or [])
         if files is None or keep_files:
             names = {name for name, _ in new}
@@ -835,6 +828,13 @@ class MoodleClient:
                 completed=completed,
             )
         )
+
+
+def _handed_in(attempt: dict[str, Any]) -> dict[str, Any]:
+    """The work itself. In a group assignment that is the group's, even when Moodle also keeps
+    an (empty) record for the user."""
+    group = _opt(attempt, "teamsubmission", dict, {})
+    return group or _opt(attempt, "submission", dict, {})
 
 
 def _submission_files(handed_in: dict[str, Any]) -> list[File]:

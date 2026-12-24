@@ -190,3 +190,20 @@ async def test_probe_reports_a_rejected_password(paths: Paths, tmp_path: Path) -
     zcs = Zcs(Auth=fault("account.AUTH_FAILED"))
     lines = await probe(_app(paths, tmp_path, {"userid": 1, "functions": []}, zcs))
     assert "FAIL Zimbra: zimbra: login rejected" in lines and zcs.logins == 1
+
+
+def test_each_kind_of_server_has_its_own_token(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SORBONNE_MCP_DIR", str(paths.root))
+    printed = []
+    for argv in (["token"], ["token", "--read-only"], ["token"]):
+        assert main(argv) == 0
+        printed.append(capsys.readouterr().out.strip())
+    assert printed[0] == printed[2] != printed[1] and len(printed[1]) >= 40
+
+
+def test_read_only_is_for_http(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["serve", "--read-only"])
+    assert "--http" in capsys.readouterr().err

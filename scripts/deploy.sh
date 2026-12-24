@@ -29,17 +29,21 @@ if [ ! -f "$ROOT/data/config.toml" ]; then
   exit 0
 fi
 docker compose up -d
-for _ in \$(seq 30); do
-  state=\$(docker inspect -f '{{.State.Status}}' sorbonne-mcp)
-  if [ "\$state" = running ] && docker exec sorbonne-mcp python -c \
-    "import urllib.request as u; u.urlopen('http://127.0.0.1:8790/health', timeout=5)" 2>/dev/null
-  then
-    echo "The server is up."
-    exit 0
-  fi
-  sleep 1
-done
-echo "The server did not start:" >&2
-docker logs --tail 20 sorbonne-mcp >&2
-exit 1
+
+wait_for() { # container, port
+  for _ in \$(seq 30); do
+    if docker exec "\$1" python -c \
+      "import urllib.request as u; u.urlopen('http://127.0.0.1:\$2/health', timeout=5)" 2>/dev/null
+    then
+      echo "\$1 is up."
+      return
+    fi
+    sleep 1
+  done
+  echo "\$1 did not start:" >&2
+  docker logs --tail 20 "\$1" >&2
+  exit 1
+}
+wait_for sorbonne-mcp 8790
+case ",\${COMPOSE_PROFILES:-}," in *,public,*) wait_for sorbonne-mcp-public 8791 ;; esac
 EOF

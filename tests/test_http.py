@@ -47,9 +47,10 @@ def files(tmp_path: Path) -> LinkedFiles:
 
 @asynccontextmanager
 async def _client(
-    paths: Paths, files: LinkedFiles, *, base: str = URL
+    paths: Paths, files: LinkedFiles, *, base: str = URL, read_only: bool = False
 ) -> AsyncIterator[httpx.AsyncClient]:
-    app = http_app(App(CONFIG, paths, httpx.AsyncClient(), files), files, URL)
+    school = App(CONFIG, paths, httpx.AsyncClient(), files)
+    app = http_app(school, files, URL, read_only=read_only)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=base) as client:
@@ -73,6 +74,33 @@ async def test_only_the_access_token_opens_the_server(paths: Paths, files: Linke
         )
         assert answer.status_code == 200 and "sorbonne" in answer.text
         assert (await client.get("/anything")).status_code == 401
+
+
+async def test_the_read_only_server_has_its_own_token_and_nothing_that_writes(
+    paths: Paths, files: LinkedFiles
+) -> None:
+    full, reading = access_token(paths), access_token(paths, read_only=True)
+    assert full != reading and access_token(paths, read_only=True) == reading
+    link = files.upload_link("a.pdf").split("/files/")[1].split()[0]
+
+    async def ask(
+        client: httpx.AsyncClient, token: str, method: str, **params: object
+    ) -> httpx.Response:
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        headers = {**ACCEPT, "authorization": f"Bearer {token}"}
+        return await client.post("/mcp", json=body, headers=headers)
+
+    async with _client(paths, files, read_only=True) as client:
+        assert (await ask(client, full, "tools/list")).status_code == 401
+        tools = (await ask(client, reading, "tools/list")).json()["result"]["tools"]
+        assert len(tools) == 18 and all(t["annotations"]["readOnlyHint"] for t in tools)
+        for name in ("zimbra_send", "moodle_call", "file_upload_link"):
+            answer = await ask(client, reading, "tools/call", name=name, arguments={})
+            assert answer.json()["result"]["isError"] is True and "Unknown tool" in answer.text
+        assert (await client.put(f"/files/{link}", content=b"x")).status_code == 405
+    async with _client(paths, files) as client:
+        assert (await ask(client, reading, "tools/list")).status_code == 401
+        assert len((await ask(client, full, "tools/list")).json()["result"]["tools"]) == 41
 
 
 async def test_another_host_name_is_refused(paths: Paths, files: LinkedFiles) -> None:

@@ -139,7 +139,8 @@ def _guarded(fn: Tool, *, writes: bool) -> Tool:
     return wrapper
 
 
-def build_server(app: App, **settings: Any) -> FastMCP:
+def build_server(app: App, *, read_only: bool = False, **settings: Any) -> FastMCP:
+    """The server with all its tools; `read_only` leaves out those that change anything."""
     from sorbonne_mcp.moodle_tools import MoodleTools
     from sorbonne_mcp.zimbra_tools import ZimbraTools
 
@@ -154,6 +155,8 @@ def build_server(app: App, **settings: Any) -> FastMCP:
 
     for tools in (MoodleTools(app), ZimbraTools(app)):
         register(tools.reading(), writes=False, destroys=False)
+        if read_only:
+            continue
         register(tools.adding(), writes=True, destroys=False)
         register(tools.destroying(), writes=True, destroys=True)
     return server

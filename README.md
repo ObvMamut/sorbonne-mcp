@@ -62,8 +62,34 @@ only opened on the NAS itself; Tailscale passes your own devices on to it.
      --header "Authorization: Bearer $(ssh nas cat /volume1/docker/sorbonne-mcp/data/access_token)"
    ```
 
-Files travel through links that work once and expire after ten minutes. claude.ai on the web or
-on a phone cannot use this server: that would need a public HTTPS address and OAuth.
+Files travel through links that work once and expire after ten minutes.
+
+### Reading from a cloud assistant
+
+An assistant that runs in somebody's cloud (the Muse app, for example) cannot reach your tailnet.
+For those there is a second, **read-only** server with a token of its own. It has none of the
+tools that change anything, and the full server's token does not open it. Only this one should
+ever get a public address.
+
+1. Add to `deploy.env`, then run `scripts/deploy.sh`:
+
+   ```sh
+   COMPOSE_PROFILES=public
+   PUBLIC_URL=https://<nas>.<tailnet>.ts.net
+   ```
+
+2. Allow HTTPS certificates and Funnel in the Tailscale admin console, then on the NAS:
+
+   ```sh
+   tailscale funnel --bg 8791         # tailscale funnel --https=443 off   closes it again
+   ```
+
+3. Give the assistant `https://<nas>.<tailnet>.ts.net/mcp` and, as a bearer token, the content of
+   `data/read_only_token`. To replace a leaked token, delete
+   that file and run `docker restart sorbonne-mcp-public`.
+
+Whatever such an assistant reads, its operator can read too. Assistants that insist on OAuth, such
+as claude.ai on the web, cannot use this server.
 
 ## Safety
 

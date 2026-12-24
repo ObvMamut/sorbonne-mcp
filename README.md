@@ -1,11 +1,14 @@
 # sorbonne-mcp
 
-An MCP server that lets Claude read and act on a Sorbonne Université **Moodle** and **Zimbra**
-account: courses, deadlines, files, hand-ins, grades, forums and messages on one side; mail and
+An [MCP](https://modelcontextprotocol.io) server that lets Claude, or another assistant, read and
+act on a Sorbonne Université **Moodle** and **Zimbra** account: courses, deadlines, files, hand-ins, grades, forums and messages on one side; mail and
 calendar on the other. It runs on your own machine (stdio) or on a server of yours (HTTP).
 
-It uses the official Moodle web service and Zimbra's own SOAP interface. It is not affiliated
-with the university.
+It uses the official Moodle web service and Zimbra's own SOAP interface, with your own login.
+
+> This is a personal project, not affiliated with or endorsed by the university. It stores your
+> password and can send mail and hand in work in your name: read [Safety](#safety) first, and make
+> sure your use of it is allowed by your university's IT rules.
 
 ## Tools
 
@@ -29,6 +32,10 @@ uv run sorbonne-mcp setup    # asks for the addresses, login and password, and t
 uv run sorbonne-mcp probe    # optional: what this account allows (reads only)
 claude mcp add --scope user sorbonne -- uv run --directory "$PWD" sorbonne-mcp serve
 ```
+
+`setup` wants the addresses you see in the browser when you open your Moodle and your webmail, the
+login of the university's sign-in page, and your e-mail address. It types the password into
+nothing but that sign-in page and Zimbra.
 
 Attachments and hand-ins are given as absolute paths; downloads go to `~/Downloads/sorbonne`.
 
@@ -118,3 +125,7 @@ as claude.ai on the web, cannot use this server.
 ```sh
 uv run pytest && uv run mypy && uv run ruff check && uv run ruff format --check
 ```
+
+## License
+
+[MIT](LICENSE)

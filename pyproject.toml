@@ -3,6 +3,7 @@ name = "sorbonne-mcp"
 version = "0.1.0"
 description = "MCP server for Moodle and Zimbra at Sorbonne Université"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "httpx",

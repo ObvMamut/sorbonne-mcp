@@ -191,14 +191,14 @@ async def _serve_stdio(config: Config, paths: Paths) -> None:
 
 
 async def _serve_http(
-    config: Config, paths: Paths, host: str, port: int, url: str, read_only: bool
+    config: Config, paths: Paths, host: str, port: int, url: str, public: bool
 ) -> None:
     import uvicorn
 
     async with httpx.AsyncClient() as http:
         # Each server clears its own folder when it starts, so two of them cannot share one.
-        files = LinkedFiles(paths.root / ("links-read-only" if read_only else "links"), url)
-        starlette = http_app(App(config, paths, http, files), files, url, read_only=read_only)
+        files = LinkedFiles(paths.root / ("links-public" if public else "links"), url)
+        starlette = http_app(App(config, paths, http, files), files, url, public=public)
         # No access log: a file link is a secret and sits in the path.
         settings = uvicorn.Config(
             starlette, host=host, port=port, access_log=False, log_config=None
@@ -227,18 +227,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         store.add_argument(flag)
     commands.add_parser("probe", help="report what this account allows (reads only)")
     token = commands.add_parser("token", help="print the access token that HTTP clients must send")
-    token.add_argument("--read-only", action="store_true", help="the read-only server's token")
+    token.add_argument("--public", action="store_true", help="the public server's token")
     serve = commands.add_parser("serve", help="run the server (over stdio unless --http)")
     serve.add_argument("--http", action="store_true")
     serve.add_argument(
-        "--read-only", action="store_true", help="with --http: offer nothing that changes anything"
+        "--public", action="store_true", help="with --http: use the public server's own token"
     )
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8790)
     serve.add_argument("--url", help="the address clients use, e.g. http://nas:8790")
     args = parser.parse_args(argv)
-    if args.command == "serve" and args.read_only and not args.http:
-        parser.error("--read-only needs --http")
+    if args.command == "serve" and args.public and not args.http:
+        parser.error("--public needs --http")
     setup_logging([], level=logging.WARNING)
     paths = default_paths()
     if args.command == "setup":
@@ -252,7 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (KeyboardInterrupt, EOFError):
             return _fail("\nstopped")
     if args.command == "token":
-        print(access_token(paths, read_only=args.read_only))
+        print(access_token(paths, public=args.public))
         return 0
     try:
         config = load_config(paths)
@@ -262,7 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_probe(config, paths))
     if args.command == "serve" and args.http:
         url = (args.url or f"http://{args.host}:{args.port}").rstrip("/")
-        asyncio.run(_serve_http(config, paths, args.host, args.port, url, args.read_only))
+        asyncio.run(_serve_http(config, paths, args.host, args.port, url, args.public))
     else:
         asyncio.run(_serve_stdio(config, paths))
     return 0

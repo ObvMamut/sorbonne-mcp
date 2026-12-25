@@ -197,13 +197,13 @@ def test_each_kind_of_server_has_its_own_token(
 ) -> None:
     monkeypatch.setenv("SORBONNE_MCP_DIR", str(paths.root))
     printed = []
-    for argv in (["token"], ["token", "--read-only"], ["token"]):
+    for argv in (["token"], ["token", "--public"], ["token"]):
         assert main(argv) == 0
         printed.append(capsys.readouterr().out.strip())
     assert printed[0] == printed[2] != printed[1] and len(printed[1]) >= 40
 
 
-def test_read_only_is_for_http(capsys: pytest.CaptureFixture[str]) -> None:
+def test_public_is_for_http(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
-        main(["serve", "--read-only"])
+        main(["serve", "--public"])
     assert "--http" in capsys.readouterr().err

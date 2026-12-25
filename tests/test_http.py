@@ -10,7 +10,7 @@ import httpx
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from sorbonne_mcp.config import Config, MoodleSettings, Paths, ZimbraSettings
+from sorbonne_mcp.config import Config, MoodleSettings, Paths, ZimbraSettings, write_secret
 from sorbonne_mcp.http import LinkedFiles, access_token, http_app
 from sorbonne_mcp.server import App
 
@@ -47,10 +47,10 @@ def files(tmp_path: Path) -> LinkedFiles:
 
 @asynccontextmanager
 async def _client(
-    paths: Paths, files: LinkedFiles, *, base: str = URL, read_only: bool = False
+    paths: Paths, files: LinkedFiles, *, base: str = URL, public: bool = False
 ) -> AsyncIterator[httpx.AsyncClient]:
     school = App(CONFIG, paths, httpx.AsyncClient(), files)
-    app = http_app(school, files, URL, read_only=read_only)
+    app = http_app(school, files, URL, public=public)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=base) as client:
@@ -76,12 +76,12 @@ async def test_only_the_access_token_opens_the_server(paths: Paths, files: Linke
         assert (await client.get("/anything")).status_code == 401
 
 
-async def test_the_read_only_server_has_its_own_token_and_nothing_that_writes(
+async def test_the_public_server_has_its_own_token_and_every_tool(
     paths: Paths, files: LinkedFiles
 ) -> None:
-    full, reading = access_token(paths), access_token(paths, read_only=True)
-    assert full != reading and access_token(paths, read_only=True) == reading
-    link = files.upload_link("a.pdf").split("/files/")[1].split()[0]
+    full, public = access_token(paths), access_token(paths, public=True)
+    assert full != public and access_token(paths, public=True) == public
+    assert (paths.root / "public_token").stat().st_mode & 0o777 == 0o600
 
     async def ask(
         client: httpx.AsyncClient, token: str, method: str, **params: object
@@ -90,17 +90,28 @@ async def test_the_read_only_server_has_its_own_token_and_nothing_that_writes(
         headers = {**ACCEPT, "authorization": f"Bearer {token}"}
         return await client.post("/mcp", json=body, headers=headers)
 
-    async with _client(paths, files, read_only=True) as client:
-        assert (await ask(client, full, "tools/list")).status_code == 401
-        tools = (await ask(client, reading, "tools/list")).json()["result"]["tools"]
-        assert len(tools) == 18 and all(t["annotations"]["readOnlyHint"] for t in tools)
-        for name in ("zimbra_send", "moodle_call", "file_upload_link"):
-            answer = await ask(client, reading, "tools/call", name=name, arguments={})
-            assert answer.json()["result"]["isError"] is True and "Unknown tool" in answer.text
-        assert (await client.put(f"/files/{link}", content=b"x")).status_code == 405
     async with _client(paths, files) as client:
-        assert (await ask(client, reading, "tools/list")).status_code == 401
-        assert len((await ask(client, full, "tools/list")).json()["result"]["tools"]) == 41
+        assert (await ask(client, public, "tools/list")).status_code == 401
+        everything = (await ask(client, full, "tools/list")).json()["result"]["tools"]
+        assert len(everything) == 41
+    async with _client(paths, files, public=True) as client:
+        assert (await ask(client, full, "tools/list")).status_code == 401
+        assert (await ask(client, public, "tools/list")).json()["result"]["tools"] == everything
+        answer = await ask(
+            client, public, "tools/call", name="file_upload_link", arguments={"name": "a.pdf"}
+        )
+        link = answer.json()["result"]["content"][0]["text"].split("/files/")[1].split()[0]
+        assert (await client.put(f"/files/{link}", content=b"x")).status_code == 201
+    assert files.read(link) == ("a.pdf", b"x")
+
+
+async def test_a_token_given_out_for_reading_does_not_open_the_public_server(
+    paths: Paths, files: LinkedFiles
+) -> None:
+    write_secret(paths, "read_only_token", "given-out-when-the-server-could-only-read")
+    headers = {**ACCEPT, "authorization": "Bearer given-out-when-the-server-could-only-read"}
+    async with _client(paths, files, public=True) as client:
+        assert (await client.post("/mcp", json=INIT, headers=headers)).status_code == 401
 
 
 async def test_another_host_name_is_refused(paths: Paths, files: LinkedFiles) -> None:

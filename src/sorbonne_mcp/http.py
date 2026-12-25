@@ -1,9 +1,9 @@
 """The server over HTTP, for a machine that is always on (a NAS).
 
 One access token opens it. It speaks plain HTTP and leaves encryption to what is in front of it.
-The full server is meant for a private network (Tailscale) and never for the open internet. The
-read-only one has its own token and none of the tools that change anything, so it can be put
-behind a public HTTPS address.
+The main server is meant for a private network (Tailscale) and never for the open internet. The
+public one has the same tools and a token of its own, so that it can be put behind a public HTTPS
+address and its token replaced without touching the user's own devices.
 """
 
 from __future__ import annotations
@@ -30,13 +30,13 @@ from sorbonne_mcp.files import MAX_UPLOAD_BYTES, save_new
 from sorbonne_mcp.server import App, build_server
 
 ACCESS_TOKEN = "access_token"
-READ_ONLY_TOKEN = "read_only_token"
+PUBLIC_TOKEN = "public_token"
 LINK_LIFETIME = timedelta(minutes=10)
 
 
-def access_token(paths: Paths, *, read_only: bool = False) -> str:
-    """The token clients of the full or the read-only server must send, made on first use."""
-    name = READ_ONLY_TOKEN if read_only else ACCESS_TOKEN
+def access_token(paths: Paths, *, public: bool = False) -> str:
+    """The token clients of the main or the public server must send, made on first use."""
+    name = PUBLIC_TOKEN if public else ACCESS_TOKEN
     try:
         return read_secret(paths, name)
     except ConfigError:
@@ -146,10 +146,9 @@ class _AccessGate:
         await self._app(scope, receive, send)
 
 
-def http_app(app: App, files: LinkedFiles, url: str, *, read_only: bool = False) -> Starlette:
+def http_app(app: App, files: LinkedFiles, url: str, *, public: bool = False) -> Starlette:
     server = build_server(
         app,
-        read_only=read_only,
         # One user and no server-to-client messages: no session state to keep or lose.
         stateless_http=True,
         json_response=True,
@@ -167,8 +166,7 @@ def http_app(app: App, files: LinkedFiles, url: str, *, read_only: bool = False)
         attaching or submitting it. `name` is the file name that the recipient will see."""
         return files.upload_link(name)
 
-    if not read_only:
-        server.tool(annotations=ToolAnnotations(destructiveHint=False))(file_upload_link)
+    server.tool(annotations=ToolAnnotations(destructiveHint=False))(file_upload_link)
 
     async def upload(request: Request) -> Response:
         link = request.path_params["link"]
@@ -201,7 +199,6 @@ def http_app(app: App, files: LinkedFiles, url: str, *, read_only: bool = False)
     starlette = server.streamable_http_app()
     starlette.add_route("/health", health, methods=["GET"])
     starlette.add_route("/files/{link}", file, methods=["GET"])
-    if not read_only:
-        starlette.add_route("/files/{link}", upload, methods=["PUT"])
-    starlette.add_middleware(_AccessGate, token=access_token(app.paths, read_only=read_only))
+    starlette.add_route("/files/{link}", upload, methods=["PUT"])
+    starlette.add_middleware(_AccessGate, token=access_token(app.paths, public=public))
     return starlette

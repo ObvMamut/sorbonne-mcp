@@ -13,3 +13,4 @@ moodle_token
 .superpowers/
 .claude/
 access_token
+public_token

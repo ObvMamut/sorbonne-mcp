@@ -71,12 +71,15 @@ only opened on the NAS itself; Tailscale passes your own devices on to it.
 
 Files travel through links that work once and expire after ten minutes.
 
-### Reading from a cloud assistant
+### Using it from a cloud assistant
 
 An assistant that runs in somebody's cloud (the Muse app, for example) cannot reach your tailnet.
-For those there is a second, **read-only** server with a token of its own. It has none of the
-tools that change anything, and the full server's token does not open it. Only this one should
-ever get a public address.
+For those there is a second, **public** server with the same tools, reading and writing, and a
+token of its own; the main server's token does not open it. Only this one should ever get a public
+address.
+
+> Whoever holds its token can read and send mail, hand in work and delete things in your name, from
+> anywhere. Use an assistant that asks you before it changes anything.
 
 1. Add to `deploy.env`, then run `scripts/deploy.sh`:
 
@@ -92,8 +95,11 @@ ever get a public address.
    ```
 
 3. Give the assistant `https://<nas>.<tailnet>.ts.net/mcp` and, as a bearer token, the content of
-   `data/read_only_token`. To replace a leaked token, delete
-   that file and run `docker restart sorbonne-mcp-public`.
+   `data/public_token`. To replace a leaked token, delete that file and run
+   `docker restart sorbonne-mcp-public`.
+
+This server used to be read-only. A `data/read_only_token` from that time opens nothing any more:
+give the assistant the new token, and delete that file and `data/links-read-only`.
 
 Whatever such an assistant reads, its operator can read too. Assistants that insist on OAuth, such
 as claude.ai on the web, cannot use this server.
